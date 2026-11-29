@@ -58,8 +58,11 @@ jobs:
           npx tsc --noEmit
       - name: Frontend
         working-directory: frontend
+        # next-env.d.ts and .next/types (PageProps, LayoutProps, image imports) are generated and
+        # git-ignored: a fresh checkout needs `next typegen` before tsc.
         run: |
           npm ci --no-audit --no-fund
+          npx next typegen
           npx tsc --noEmit
           npx eslint src
 
