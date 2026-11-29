@@ -8,6 +8,7 @@ import { AuthFeatureTiles, AuthShell, safeNextPath } from "@/components/AuthShel
 import { errorMessage } from "@/components/feedback";
 import { ApiError, workeasy360SignInUrl } from "@/lib/api";
 import { isNativeApp } from "@/lib/native";
+import { appSignInSupported, continueWithWorkeasy360, openWorkeasy360Page } from "@/lib/workeasy360-app";
 import { PasswordInput } from "@/components/PasswordInput";
 import { PhoneWelcome } from "@/components/phone/PhoneWelcome";
 import { useIsPhone } from "@/lib/use-phone";
@@ -31,7 +32,9 @@ const SSO_ERRORS: Record<string, string> = {
   wrong_organization: "That sign-in was for a different organization than the one you chose. Please try again.",
   organization_missing: "Choose an organization in WorkEasy360, then try again.",
   email_unverified: "Verify your email address in WorkEasy360, then try again.",
-  not_entitled: "Your organization doesn't have access to HRMS. Ask an administrator in WorkEasy360.",
+  not_entitled:
+    "Your organization doesn't have HRMS yet. An owner can start a free trial or buy it in the WorkEasy360 Store.",
+  no_seat: "Your organization has HRMS, but you don't have a seat. Ask an administrator in WorkEasy360 to assign you one.",
   access_unverified: "HRMS couldn't confirm your organization's access with WorkEasy360. Please try again shortly.",
   organization_not_linked: "Your organization isn't set up in HRMS yet. Ask your administrator.",
   not_enrolled: "You're not set up in your company's HRMS yet. Ask your HR team to add you with this email address.",
@@ -40,6 +43,20 @@ const SSO_ERRORS: Record<string, string> = {
     "An HRMS account with this email already exists but isn't linked to this WorkEasy360 account. Contact your administrator to link it.",
   rate_limited: "Too many sign-in attempts. Please wait a minute and try again.",
 };
+
+/** The refusals that come with a way back to the WorkEasy360 Store. */
+const STORE_ERRORS = new Set(["not_entitled", "no_seat"]);
+
+function StoreLink({ show, href }: { show: boolean; href?: string }) {
+  if (!show || !href) return null;
+  return (
+    <p className="c-hint">
+      <a href={href} className="font-medium underline">
+        Go to the WorkEasy360 Store
+      </a>
+    </p>
+  );
+}
 
 export default function LoginPage() {
   const { user, loading, login, completeMfaLogin } = useAuth();
@@ -62,15 +79,17 @@ export default function LoginPage() {
   const [showForm, setShowForm] = useState(false);
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // A WorkEasy360 refusal (not_entitled / no_seat) that offers the Store.
+  const [storeRefusal, setStoreRefusal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  // The Android app keeps password sign-in for now: WorkEasy360 sign-in from an app needs the
-  // system browser and an app-link redirect (RFC 8252, docs/workeasy360-sso.md), not this WebView.
-  const [native, setNative] = useState(false);
+  // The Android app signs in with WorkEasy360 too, but in the system browser (RFC 8252,
+  // workeasy360-app.ts), never in this WebView. An APK from before that release cannot.
+  const [native, setNative] = useState({ app: false, supported: false });
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the native bridge is only visible after hydration
-    setNative(isNativeApp());
+    setNative({ app: isNativeApp(), supported: appSignInSupported() });
   }, []);
-  const workeasy360Available = Boolean(config?.workeasy360?.enabled) && !native;
+  const workeasy360Available = Boolean(config?.workeasy360?.enabled) && (!native.app || native.supported);
   const passwordAllowed = config?.passwordSignIn !== false;
 
   // Already signed in: skip the form.
@@ -86,6 +105,7 @@ export default function LoginPage() {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- restoring saved values on mount
     if (prefillEmail || search.get("next") || ssoError) setShowForm(true);
     if (ssoError) setError(SSO_ERRORS[ssoError] ?? SSO_ERRORS.refused);
+    if (ssoError) setStoreRefusal(STORE_ERRORS.has(ssoError));
     if (prefillEmail) setEmail(prefillEmail);
     try {
       localStorage.removeItem(LEGACY_ORG_KEY);
@@ -198,6 +218,12 @@ export default function LoginPage() {
   const workeasy360Button = workeasy360Available && (
     <a
       href={workeasy360SignInUrl(safeNextPath())}
+      onClick={(e) => {
+        // In the app: the system browser, with the hand-over back to the app.
+        if (!native.app) return;
+        e.preventDefault();
+        void continueWithWorkeasy360(safeNextPath());
+      }}
       className="flex h-11 w-full short:h-10 items-center justify-center gap-2 rounded-md border-2 border-[color:var(--we-accent)] text-base font-semibold text-accent-strong hover:bg-accent-soft"
     >
       <KeyRound className="size-5" strokeWidth={2} aria-hidden />
@@ -212,11 +238,29 @@ export default function LoginPage() {
       <AuthShell title="HRMS Login" subtitle="Sign in with your WorkEasy360 account." footer={<AuthFeatureTiles />}>
         <div className="space-y-4">
           <ErrorBanner message={error} />
+          <StoreLink show={storeRefusal && Boolean(error)} href={config?.workeasy360?.storeUrl} />
           {workeasy360Button || (
             <p className="c-hint" role="status">
-              {native
-                ? "Sign in with WorkEasy360 isn't available in the app yet. Please use HRMS in your browser."
+              {native.app
+                ? "Please update the HRMS app to sign in with WorkEasy360. You can also use HRMS in your browser."
                 : "Sign-in is being set up. Please try again shortly."}
+            </p>
+          )}
+          {workeasy360Button && config.workeasy360?.signupUrl && (
+            // Sign-up is WorkEasy360's too: there is no HRMS account to create.
+            <p className="c-hint text-center">
+              New to WorkEasy360?{" "}
+              <a
+                href={config.workeasy360.signupUrl}
+                className="c-link font-semibold"
+                onClick={(e) => {
+                  if (!native.app) return;
+                  e.preventDefault();
+                  openWorkeasy360Page(config.workeasy360!.signupUrl!);
+                }}
+              >
+                Create an account
+              </a>
             </p>
           )}
         </div>
@@ -312,6 +356,7 @@ export default function LoginPage() {
         )}
 
         <ErrorBanner message={error} />
+        <StoreLink show={storeRefusal && Boolean(error)} href={config?.workeasy360?.storeUrl} />
 
         <Button type="submit" icon={LogIn} loading={submitting} className="h-11 w-full text-base short:h-10">
           Log In to HRMS

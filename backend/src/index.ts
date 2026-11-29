@@ -32,6 +32,7 @@ import rolesRoutes from "./modules/roles/roles.routes";
 import { verifyAssistantConfig } from "./ai/config";
 import { seedPermissions } from "./utils/seedPermissions";
 import workeasy360Routes from "./workeasy360/routes";
+import workeasy360WellKnown from "./workeasy360/wellKnown";
 import { configurationProblems } from "./workeasy360/settings";
 
 const app = express();
@@ -87,6 +88,8 @@ async function health(_req: express.Request, res: express.Response) {
 app.get("/health", health);
 app.get("/api/health", health);
 
+// The automatic sign-in setup document (ADR-074): at the host root, routed here by nginx.
+app.use(workeasy360WellKnown);
 // "Continue with WorkEasy360" (start, callback, sign-out, back-channel logout), then password sign-in.
 app.use("/api/auth", workeasy360Routes);
 app.use("/api/auth", authRoutes);

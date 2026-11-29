@@ -22,6 +22,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- The return from WorkEasy360 sign-in in the system browser (RFC 8252 section 7.1,
+                 a reverse-domain private scheme): com.workeasy360.hrms://signed-in?code=... The
+                 code is useless without the verifier the app kept (docs/workeasy360-sso.md). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.workeasy360.hrms" android:host="signed-in" />
+            </intent-filter>
+
         </activity>
 
         <provider

@@ -91,29 +91,28 @@ everywhere") every session of every account linked to that person, however start
 
 ## Register HRMS in Super Admin
 
-Use the product's real host (see [Before go-live](#before-go-live): not the sslip.io address). With
-`https://hrms.example.com` standing for it:
+The product's host is `https://hrms.workeasy360.com` (see [Before go-live](#before-go-live)):
 
 | Field | Value |
 |---|---|
 | Product code | `workeasy_hrms` (or set `WORKEASY360_PRODUCT_CODE` to the code the catalog uses) |
-| Launch URL | `https://hrms.example.com/api/auth/workeasy360/start` (the launcher adds `?organization=<uuid>`) |
-| Redirect URI | `https://hrms.example.com/api/auth/callback/workeasy360` (exact) |
-| Back-channel logout URI | `https://hrms.example.com/api/auth/workeasy360/backchannel-logout` (same origin as the redirect URI, as ADR-069 requires) |
-| Post-logout redirect URI | `https://hrms.example.com/login` |
-| Login URL | `https://hrms.example.com/login` |
+| Launch URL | `https://hrms.workeasy360.com/api/auth/workeasy360/start` (the launcher adds `?organization=<uuid>`) |
+| Redirect URI | `https://hrms.workeasy360.com/api/auth/callback/workeasy360` (exact) |
+| Back-channel logout URI | `https://hrms.workeasy360.com/api/auth/workeasy360/backchannel-logout` (same origin as the redirect URI, as ADR-069 requires) |
+| Post-logout redirect URI | `https://hrms.workeasy360.com/login` |
+| Login URL | `https://hrms.workeasy360.com/login` |
 | Sign-in mode | `sso_optional` while password sign-in stays on; `sso_only` once `WORKEASY360_SSO_ONLY=true` |
 | Scopes | `openid email profile organization` (`email` is required: it carries `email_verified`) |
 | Client authentication | `private_key_jwt`: add the **public** key from `keygen` as a credential; note its credential id (`WORKEASY360_KEY_ID`) |
-| Domains | Prove `hrms.example.com` with its DNS TXT record (ADR-070) before activation |
+| Domains | Prove `hrms.workeasy360.com` with its DNS TXT record (ADR-070) before activation |
 
 Or with the platform's operator command (the back-channel URI is then set in the console):
 
 ```
 manage.py connect_product_sso --actor <staff email> --product workeasy_hrms \
-    --redirect-uri https://hrms.example.com/api/auth/callback/workeasy360 \
-    --post-logout-redirect-uri https://hrms.example.com/login \
-    --sign-in-mode sso_optional --login-url https://hrms.example.com/login \
+    --redirect-uri https://hrms.workeasy360.com/api/auth/callback/workeasy360 \
+    --post-logout-redirect-uri https://hrms.workeasy360.com/login \
+    --sign-in-mode sso_optional --login-url https://hrms.workeasy360.com/login \
     --scopes "openid email profile organization" \
     --public-key-file workeasy360-public.pem
 ```
@@ -145,6 +144,42 @@ In `backend/.env` (development) or `deploy/.env` (production). See `backend/.env
 The API refuses to start when the sign-in is half configured, or uses http outside a loopback host
 in development (`configurationProblems()` in `src/workeasy360/settings.ts`). With none of the
 variables set, HRMS behaves exactly as before.
+
+| `WORKEASY360_DEFAULT_ROLE` | `HR`, `Manager` or `Employee` (never `Admin`): added at a person's first WorkEasy360 sign-in when `product_role` is absent or unknown. Default empty: nothing is added. |
+| `WORKEASY360_SIGNUP_URL` | WorkEasy360's sign-up (https), where "Create an account" and `/register` go. Empty: `WORKEASY360_STORE_URL`. |
+| `WORKEASY360_STORE_URL` | The WorkEasy360 Store (https), linked from the `not_entitled` and `no_seat` sign-in pages. Empty: no link. |
+
+## Product roles (platform ADR-078)
+
+Under the `organization` scope the ID token carries `product_role`, which Super Admin's default
+product-role policy decides. HRMS stays **HR-first**: it never creates a person from a sign-in.
+
+- At a person's **first** WorkEasy360 sign-in, the role the claim maps to is **added** to the
+  roles HR gave them. That is the automatic link, or the first sign-in after `link-user`
+  (`external_identities.lastLoginAt` was empty). Mapping (`backend/src/workeasy360/roles.ts`):
+  `admin` → HR, `member` → Employee, `viewer` → Employee. HRMS's own `hr`, `manager` and
+  `employee` are accepted too.
+- The claim is accepted only if it matches `^[a-z][a-z0-9_]{1,31}$`. An absent or unknown claim
+  falls back to `WORKEASY360_DEFAULT_ROLE`, and when that is empty nothing is added.
+- **Admin is never granted** by a claim. The company's creator is its Admin because they created
+  it. `organization_roles` is never read.
+- Later sign-ins re-sync nothing. Each application is audited as `user.workeasy360_role_applied`.
+
+## Opening HRMS directly, and automatic setup
+
+- **Direct visit (integration guide §6b).** When `WORKEASY360_SSO_ONLY=true`, a page visit with
+  no session goes straight to `/api/auth/workeasy360/start?next=<page>` (`frontend/src/lib/auto-sign-in.ts`).
+  It does not do this:
+  - on `/login`;
+  - after a sign-out of HRMS (the browser-session cookie `hrms_w360_signed_out`);
+  - within 60 s of an automatic start that left no session (`hrms_w360_auto`).
+
+  A sign-in clears both cookies. API calls still answer 401. While password sign-in is on,
+  nothing changes: `/login` offers both ways in.
+- **Automatic setup (ADR-074 §3).** `GET /.well-known/workeasy360-sso` serves the
+  `workeasy360-sso/1` document: the product code, client id, issuer, addresses and the
+  **public** key. With `?challenge=` it adds a 120 s proof JWT (`typ` `w360-sso-setup+jwt`,
+  `aud` `<issuer>/sso-setup`). nginx sends that path to the API.
 
 ## Operator commands
 
@@ -192,8 +227,23 @@ password sessions as they are, so nobody is locked out while linking and the mig
 proven. Passwords are retired by `WORKEASY360_SSO_ONLY=true`, not by linking: with it, password
 sign-in, registration, resets and password changes are refused and every password session ends at
 its next request (`WORKEASY360_SIGN_IN_REQUIRED`); the stored hashes stay in the database, unused.
-Turn it on only after every live person is linked and the Android app signs in through WorkEasy360
-(see [The Android app](#the-android-app)); until then it would lock app users out.
+The Android app signs in through WorkEasy360 from the release that added it (see
+[The Android app](#the-android-app)): install that APK before turning SSO-only on.
+
+SSO-only is the target: **sign-up and sign-in happen only at WorkEasy360**. With it on, the web
+app follows suit:
+
+- `/register` sends people to `WORKEASY360_SIGNUP_URL` (else the Store), and the login page links
+  there ("New to WorkEasy360? Create an account").
+- `/forgot-password` and `/reset-password` (old invite and reset links included) say the password
+  is WorkEasy360's.
+- The employee page shows no invite or reset button, and Settings → Account and the account
+  menu show no HRMS password or 2FA.
+- The API refuses HRMS 2FA setup too.
+
+A new company comes from a person's first sign-in after they sign up and start a trial at
+WorkEasy360 (`WORKEASY360_CREATE_ORGANIZATIONS`, on by default). New employees are still added by
+HR (HR-first) and are linked on their first sign-in.
 
 ## Run it locally against a provider on 127.0.0.1:8031
 
@@ -283,35 +333,37 @@ HRMS_TEST_DATABASE_URL="postgresql://hrms:hrms_local_only@127.0.0.1:15561/hrms" 
 
 ## The Android app
 
-The app (`mobile/`) is a Capacitor WebView that loads the live site. It **stays on password sign-in**
-for now: the login page hides "Continue with WorkEasy360" inside the app. Signing in through
-WorkEasy360 inside a WebView would be an embedded user agent, which OAuth for native apps (RFC 8252)
-rules out, and Capacitor would open the provider in the system browser anyway, where the session
-cookie would land outside the app.
+The app (`mobile/`) is a Capacitor WebView around the live site. It signs up, signs in and signs
+out with WorkEasy360 exactly as the web does, but in the **system browser** (Chrome Custom Tabs,
+`@capacitor/browser`), never inside the WebView, as RFC 8252 requires. The web side is
+`frontend/src/lib/workeasy360-app.ts` and the server side is `backend/src/workeasy360/appHandoff.ts`.
 
-What the app needs (a separate, testable-on-a-device change, not in this branch):
+1. "Continue with WorkEasy360", or an automatic start on a direct visit, makes a random verifier
+   and keeps it in the WebView. It opens `/api/auth/workeasy360/start?app_challenge=<S256 of the
+   verifier>` in Custom Tabs, and the whole OpenID Connect flow runs there as on the web: the same
+   redirect URI, PKCE, state, nonce, flow cookie and every check.
+2. The callback opens the session in the database, sets **no** cookie in the browser, and sends
+   it to `com.workeasy360.hrms://signed-in?code=<one-time code>` (or `?sso_error=<code>`). The app
+   claims that scheme (the manifest's intent filter; RFC 8252 §7.1) and receives it through
+   `@capacitor/app`.
+3. The app posts the code **with its verifier** to `POST /api/auth/workeasy360/app-handoff` from
+   inside the WebView, which receives the session cookie. A code is good once, for 120 s, and only
+   with the verifier whose challenge started the flow. An app that hijacks the scheme cannot use
+   it, and a wrong try burns it. A back-channel logout before the hand-over ends that session too.
 
-1. Open the authorization request in the **system browser** (Custom Tabs, `@capacitor/browser`), with
-   its own PKCE verifier, state and nonce.
-2. Register a **claimed https redirect** (Android App Link) such as
-   `https://<hrms host>/app/callback/workeasy360`: an intent filter with `autoVerify` in the manifest
-   and `/.well-known/assetlinks.json` on the HRMS host naming `com.workeasy360.hrms` and the signing
-   key's SHA-256. Register that URI with WorkEasy360 too.
-3. Receive the callback (`@capacitor/app` `appUrlOpen`), close the browser, and hand the code, state
-   and verifier to a new HRMS endpoint that exchanges them exactly as the web callback does and opens
-   the session inside the WebView (sets the session cookie for the WebView's own cookie store).
-4. Rebuild and sign the APK. This needs the final domain: the App Link and `assetlinks.json` cannot
-   be bound to the sslip.io address.
+Sign-up and the Store open in the system browser. "Sign out of HRMS and WorkEasy360" runs
+WorkEasy360's end-session there too, because that is where its session lives. Nothing new is
+registered at WorkEasy360: the app uses the web's redirect URI.
 
-Until then **do not set `WORKEASY360_SSO_ONLY=true`**: app users would be locked out.
+An APK from before this release has no browser plugin. Its sign-in page asks the person to update
+the app.
 
 ## Before go-live
 
-1. **Move off sslip.io.** `52-66-103-213.sslip.io` is not a domain the owner controls, so it cannot
-   be proven with a DNS TXT record, and WorkEasy360 refuses to activate an integration until every
-   hostname in it is proven (ADR-070). Choose a host under a domain the owner controls (for example
-   `hrms.workeasy360.com`), point it at the server, issue its certificate (`deploy/scripts/init-letsencrypt.sh`),
-   set the `DOMAIN` repository variable, and rebuild the APK, whose server URL is the sslip.io address.
+1. **The host is `hrms.workeasy360.com`** (through Cloudflare). The web bundle is built for it
+   (`deploy.yml`, `PUBLIC_DOMAIN`) and the APK loads it (`mobile/capacitor.config.json`). Register
+   every HRMS address with WorkEasy360 on this host, and set the server's `deploy/.env`
+   `WORKEASY360_*` values (redirect URI `https://hrms.workeasy360.com/api/auth/callback/workeasy360`).
 2. Publish the `_w360-product-verify.<host>` TXT record Super Admin shows, and keep it published.
 3. Generate the production key pair; put the private key in the secret store and mount it into the
    `api` container; set the `WORKEASY360_*` variables in `deploy/.env`.
@@ -323,6 +375,6 @@ Until then **do not set `WORKEASY360_SSO_ONLY=true`**: app users would be locked
    `WORKEASY360_LINK_BY_VERIFIED_EMAIL` off unless the owner accepts verified-email linking).
 6. Deploy (the migration is additive), run `check --organization <uuid>`, sign in once and sign out
    everywhere, run the platform's conformance run, then activate and publish the integration.
-7. Keep `WORKEASY360_SSO_ONLY` off until the Android app signs in through WorkEasy360.
+7. Install the APK that signs in through WorkEasy360 before turning `WORKEASY360_SSO_ONLY` on.
 8. Issuer: configure the one the kit names today (`auth.`); move to `accounts.` only in a release that
    also runs `move-issuer --from https://auth.workeasy360.com --apply`.

@@ -3,7 +3,7 @@
   "appName": "WorkEasy360 HRMS",
   "webDir": "www",
   "server": {
-    "url": "https://52-66-103-213.sslip.io/dashboard",
+    "url": "https://hrms.workeasy360.com/dashboard",
     "errorPath": "offline.html"
   },
   "android": {

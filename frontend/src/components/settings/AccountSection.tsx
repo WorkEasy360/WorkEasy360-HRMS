@@ -7,6 +7,7 @@ import { PasswordInput, PasswordStrength } from "@/components/PasswordInput";
 import { Button, Card, ErrorBanner } from "@/ui";
 import { apiFetch, setTokens } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { useAppConfig } from "@/lib/use-app-config";
 
 /**
  * Settings 7.3.1 — My account & security. Password, two-factor setup and
@@ -15,8 +16,10 @@ import { useAuth } from "@/lib/auth-context";
  */
 export function AccountSection() {
   const { user, refetchUser } = useAuth();
-  if (user && user.hasPassword === false) {
-    // Created by a WorkEasy360 sign-in: there is no HRMS password or HRMS two-step verification.
+  const config = useAppConfig();
+  if ((user && user.hasPassword === false) || config?.passwordSignIn === false) {
+    // Created by a WorkEasy360 sign-in, or WorkEasy360 is the only way in: there is no HRMS
+    // password or HRMS two-step verification to manage.
     return (
       <div className="max-w-3xl space-y-6">
         <Card className="p-5">

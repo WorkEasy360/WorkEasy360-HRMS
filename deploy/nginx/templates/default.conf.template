@@ -76,6 +76,11 @@ server {
         proxy_pass $api_upstream;
     }
 
+    # WorkEasy360's automatic sign-in setup document (ADR-074) is served by the API.
+    location = /.well-known/workeasy360-sso {
+        proxy_pass $api_upstream;
+    }
+
     location / {
         proxy_pass $web_upstream;
     }

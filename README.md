@@ -11,7 +11,7 @@ README.md
 ```
 
 > **Developers start here: [DEVELOPMENT.md](./DEVELOPMENT.md)** — local setup, code map, conventions, and how to ship.
-> Production deployment (EC2 + shared Aurora PostgreSQL, deployed by GitHub Actions): [deploy/README.md](./deploy/README.md). Live: https://52-66-103-213.sslip.io
+> Production deployment (EC2 + shared Aurora PostgreSQL, deployed by GitHub Actions): [deploy/README.md](./deploy/README.md). Live: https://hrms.workeasy360.com
 
 ## Prerequisites
 

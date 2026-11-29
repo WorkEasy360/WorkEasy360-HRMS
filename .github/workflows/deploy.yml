@@ -4,7 +4,10 @@
 #
 # Repository settings this needs (see deploy/README.md, "Deploying from GitHub"):
 #   secrets:   EC2_HOST, EC2_USER, EC2_SSH_KEY
-#   variables: DOMAIN  (public hostname, baked into the web bundle and its CSP)
+#
+# The public hostname is fixed here (PUBLIC_DOMAIN below): it is baked into the web bundle and its
+# CSP, checked after the rollout, and registered with WorkEasy360 and in the Android app
+# (mobile/capacitor.config.json), so it changes in this repository, with them, not in a setting.
 name: Deploy
 
 on:
@@ -27,6 +30,9 @@ permissions:
   contents: read
   packages: write
 
+env:
+  PUBLIC_DOMAIN: hrms.workeasy360.com
+
 jobs:
   build:
     name: Build ${{ matrix.name }}
@@ -43,12 +49,6 @@ jobs:
             file: frontend/Dockerfile
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check configuration
-        if: vars.DOMAIN == ''
-        run: |
-          echo "::error::Set the repository variable DOMAIN (Settings → Secrets and variables → Actions → Variables)"
-          exit 1
 
       - name: Image name
         id: image
@@ -74,7 +74,7 @@ jobs:
           # Links the package to this repository, so the workflow token can pull it.
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           build-args: |
-            NEXT_PUBLIC_API_URL=https://${{ vars.DOMAIN }}/api
+            NEXT_PUBLIC_API_URL=https://${{ env.PUBLIC_DOMAIN }}/api
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
@@ -126,8 +126,8 @@ jobs:
       - name: Smoke test
         run: |
           for i in $(seq 1 10); do
-            if curl -fsS "https://${{ vars.DOMAIN }}/api/health" && curl -fsS -o /dev/null "https://${{ vars.DOMAIN }}/login"; then
-              echo; echo "Live: https://${{ vars.DOMAIN }}"; exit 0
+            if curl -fsS "https://${{ env.PUBLIC_DOMAIN }}/api/health" && curl -fsS -o /dev/null "https://${{ env.PUBLIC_DOMAIN }}/login"; then
+              echo; echo "Live: https://${{ env.PUBLIC_DOMAIN }}"; exit 0
             fi
             sleep 6
           done

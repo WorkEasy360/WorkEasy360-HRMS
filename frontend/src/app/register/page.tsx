@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
 import { AuthShell } from "@/components/AuthShell";
+import { CentralSignUp, isCentralOnly } from "@/components/CentralAccount";
 import { errorMessage, useFeedback } from "@/components/feedback";
 import { PasswordInput, PasswordStrength, passwordIssues } from "@/components/PasswordInput";
 import { Button, ErrorBanner } from "@/ui";
@@ -62,6 +63,9 @@ export default function RegisterPage() {
       setSubmitting(false);
     }
   }
+
+  // Sign-up is WorkEasy360's alone: never an HRMS form.
+  if (config && isCentralOnly(config)) return <CentralSignUp config={config} />;
 
   if (config && !config.registrationEnabled) {
     return (

@@ -4,6 +4,7 @@ import { openSession } from "../auth/sessions";
 import { cookiesSecure, readSessionCookie, setSessionCookie } from "../auth/sessionCookie";
 import { rateLimit } from "../middleware/rateLimit";
 import { familyOf, issueRefreshToken, revokeFamily } from "../utils/refreshTokens";
+import { APP_CHALLENGE, APP_RETURN, createHandoff, redeemHandoff } from "./appHandoff";
 import { endFromLogoutToken } from "./backchannel";
 import { describe, MAX_IDENTIFIER_LENGTH, workeasy360Client, type VerifiedLogoutToken } from "./client";
 import { entitlements } from "./entitlements";
@@ -17,7 +18,8 @@ import { workeasy360 } from "./settings";
 /**
  * "Continue with WorkEasy360", mounted under /api/auth:
  *
- *   GET  /api/auth/workeasy360/start               ?organization=<uuid>&next=<path>
+ *   GET  /api/auth/workeasy360/start               ?organization=<uuid>&next=<path>[&app_challenge=<S256>]
+ *   POST /api/auth/workeasy360/app-handoff         the Android app's hand-over (appHandoff.ts)
  *   GET  /api/auth/callback/workeasy360            the registered redirect URI
  *   GET  /api/auth/workeasy360/logout              on to WorkEasy360's sign-out (changes nothing here)
  *   POST /api/auth/workeasy360/backchannel-logout  the registered back-channel logout URI
@@ -39,6 +41,12 @@ import { workeasy360 } from "./settings";
 export const FLOW_COOKIE = "hrms_w360_flow";
 export const SECURE_FLOW_COOKIE = `__Host-${FLOW_COOKIE}`;
 const CALLBACK_PATH = "/api/auth/callback/workeasy360";
+/**
+ * Set by the web app (frontend/src/lib/auto-sign-in.ts; the names must match): the sign-out
+ * marker (a browser-session cookie) and the 60-second automatic-start loop guard.
+ */
+export const SIGNED_OUT_COOKIE = "hrms_w360_signed_out";
+export const AUTO_START_COOKIE = "hrms_w360_auto";
 const MAX_CODE = 2048;
 const MAX_STATE = 512;
 const MAX_LOGOUT_TOKEN = 16 * 1024;
@@ -54,7 +62,13 @@ const signInLimiter = rateLimit({
 
 router.get("/workeasy360/start", signInLimiter, async (req, res) => {
   noStore(res);
-  if (!workeasy360.configured) return fail(res, "unavailable", "not configured");
+  // The Android app starts here in the system browser with the challenge of a verifier it keeps
+  // (appHandoff.ts); a malformed one is refused rather than turned into a web sign-in.
+  const appChallenge = typeof req.query.app_challenge === "string" ? req.query.app_challenge : "";
+  const app = "app_challenge" in req.query;
+  const refuse = app ? failToApp : fail;
+  if (app && !APP_CHALLENGE.test(appChallenge)) return refuse(res, "refused", "malformed app_challenge");
+  if (!workeasy360.configured) return refuse(res, "unavailable", "not configured");
   const hint = typeof req.query.organization === "string" ? req.query.organization : "";
   // Forwarded only when it is a UUID; anything else is dropped and WorkEasy360 asks.
   const organization = UUID.test(hint) ? hint.toLowerCase() : "";
@@ -62,11 +76,11 @@ router.get("/workeasy360/start", signInLimiter, async (req, res) => {
   try {
     const request = await workeasy360Client().authorizationRequest(organization ? { organizationId: organization } : {});
     const flowId = newFlowId();
-    await saveFlow(flowId, { state: request.state, nonce: request.nonce, codeVerifier: request.codeVerifier, organization, next });
+    await saveFlow(flowId, { state: request.state, nonce: request.nonce, codeVerifier: request.codeVerifier, organization, next, appChallenge });
     res.cookie(flowCookieName(), flowId, flowCookieOptions(FLOW_TTL_SECONDS * 1000));
     return res.redirect(302, request.url);
   } catch (error) {
-    return fail(res, codeFor(error), describe(error));
+    return refuse(res, codeFor(error), describe(error));
   }
 });
 
@@ -85,14 +99,17 @@ router.get("/callback/workeasy360", signInLimiter, async (req, res) => {
   }
 
   const query = new URL(req.originalUrl, "http://callback.invalid").searchParams;
+  // A sign-in the app started reports back to the app, success or failure.
+  const forApp = Boolean(flow?.appChallenge);
+  const refuse = forApp ? failToApp : fail;
   const providerError = (query.get("error") ?? "").slice(0, 64);
-  if (providerError) return fail(res, codeForProviderError(providerError), `provider returned error=${providerError}`);
+  if (providerError) return refuse(res, codeForProviderError(providerError), `provider returned error=${providerError}`);
   if (!flow) return fail(res, "expired", "no pending flow for this browser");
   const state = (query.get("state") ?? "").slice(0, MAX_STATE);
-  if (!state || !safeEqual(state, flow.state)) return fail(res, "expired", "state does not match the pending flow");
-  if (!workeasy360.configured) return fail(res, "unavailable", "not configured");
+  if (!state || !safeEqual(state, flow.state)) return refuse(res, "expired", "state does not match the pending flow");
+  if (!workeasy360.configured) return refuse(res, "unavailable", "not configured");
   const code = query.get("code") ?? "";
-  if (!code || code.length > MAX_CODE) return fail(res, "refused", "no usable code");
+  if (!code || code.length > MAX_CODE) return refuse(res, "refused", "no usable code");
 
   try {
     const client = workeasy360Client();
@@ -108,15 +125,19 @@ router.get("/callback/workeasy360", signInLimiter, async (req, res) => {
     // what catches a change in between and a misconfigured grant). An outage never refuses.
     const access = await entitlements().check(organization, { subject: claims.sub, fresh: true });
     if (!access.allowed) {
-      throw new SsoRefusal(access.status === "refused" ? "access_unverified" : "not_entitled", `entitlement ${access.reason}`);
+      const code = access.status === "refused" ? "access_unverified" : access.reason === "no_seat" ? "no_seat" : "not_entitled";
+      throw new SsoRefusal(code, `entitlement ${access.reason}`);
     }
 
     const signedIn = await provisionSignIn(claims, client.issuer);
 
     // Account switching and fixation: whatever session this browser already holds ends here.
-    const presented = readSessionCookie(req);
-    const presentedFamily = presented ? familyOf(presented) : null;
-    if (presentedFamily) await revokeFamily(presentedFamily, "replaced_by_sign_in");
+    // (For the app, the WebView's own session is replaced at the hand-over instead.)
+    if (!forApp) {
+      const presented = readSessionCookie(req);
+      const presentedFamily = presented ? familyOf(presented) : null;
+      if (presentedFamily) await revokeFamily(presentedFamily, "replaced_by_sign_in");
+    }
 
     const sessionId = await openSession(signedIn.userId, signedIn.organizationId, {
       method: "WORKEASY360",
@@ -125,20 +146,49 @@ router.get("/callback/workeasy360", signInLimiter, async (req, res) => {
       providerSid: typeof claims.sid === "string" && claims.sid.length <= MAX_IDENTIFIER_LENGTH ? claims.sid : null,
       workeasy360OrganizationId: organization,
     });
+    if (forApp) {
+      // No cookie in the system browser: the session goes to the app, which proves it started
+      // this sign-in with its verifier (appHandoff.ts).
+      const handoff = await createHandoff({ appChallenge: flow.appChallenge, sessionId, userId: signedIn.userId, next: flow.next });
+      logSignIn(signedIn, "app");
+      return res.redirect(302, `${APP_RETURN}?code=${encodeURIComponent(handoff)}`);
+    }
     setSessionCookie(res, await issueRefreshToken(signedIn.userId, sessionId));
-    console.log(
-      JSON.stringify({
-        msg: "workeasy360.sign_in",
-        organizationId: signedIn.organizationId,
-        userId: signedIn.userId,
-        organizationCreated: signedIn.organizationCreated,
-        linked: signedIn.linked,
-      }),
-    );
+    // A sign-in clears the sign-out marker and the loop guard (integration guide section 6b).
+    clearAutoSignInMarkers(res);
+    logSignIn(signedIn, "web");
     return res.redirect(302, `${workeasy360.appOrigin}${flow.next}`);
   } catch (error) {
-    return fail(res, codeFor(error), describe(error));
+    return refuse(res, codeFor(error), describe(error));
   }
+});
+
+/**
+ * The Android app's half of an app sign-in: called from inside its WebView with the one-time
+ * code the system browser brought back and the verifier the app kept. Opens nothing new: it
+ * hands the session the callback opened to this WebView, as the session cookie.
+ *
+ * - 200 `{ next }`: signed in; the page renews its access token from the cookie as usual;
+ * - 400 `{ error: "expired" }`: unknown, used, too old, or the verifier does not match.
+ */
+router.post("/workeasy360/app-handoff", signInLimiter, express.json({ limit: "4kb" }), async (req, res) => {
+  noStore(res);
+  if (!workeasy360.configured) return res.status(404).json({ error: "not_found" });
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const code = typeof body.code === "string" ? body.code : "";
+  const verifier = typeof body.verifier === "string" ? body.verifier : "";
+  const handoff = await redeemHandoff(code, verifier);
+  if (!handoff) {
+    console.warn(JSON.stringify({ msg: "workeasy360.app_handoff_refused" }));
+    return res.status(400).json({ error: "expired" });
+  }
+  // Account switching and fixation inside the app: the WebView's previous session ends here.
+  const presented = readSessionCookie(req);
+  const presentedFamily = presented ? familyOf(presented) : null;
+  if (presentedFamily) await revokeFamily(presentedFamily, "replaced_by_sign_in");
+  setSessionCookie(res, await issueRefreshToken(handoff.userId, handoff.sessionId));
+  clearAutoSignInMarkers(res);
+  return res.json({ next: handoff.next });
 });
 
 /**
@@ -229,6 +279,31 @@ function flowCookieOptions(maxAge: number): CookieOptions {
 function fail(res: Response, code: SsoErrorCode, detail: string) {
   console.warn(JSON.stringify({ msg: "workeasy360.sign_in_failed", code, detail }));
   return res.redirect(302, `${workeasy360.appOrigin}/login?sso_error=${encodeURIComponent(code)}`);
+}
+
+/** An app sign-in that failed: back to the app, which shows /login?sso_error=<code> itself. */
+function failToApp(res: Response, code: SsoErrorCode, detail: string) {
+  console.warn(JSON.stringify({ msg: "workeasy360.sign_in_failed", code, detail, app: true }));
+  return res.redirect(302, `${APP_RETURN}?sso_error=${encodeURIComponent(code)}`);
+}
+
+/** A sign-in clears the sign-out marker and the loop guard (integration guide section 6b). */
+function clearAutoSignInMarkers(res: Response): void {
+  for (const name of [SIGNED_OUT_COOKIE, AUTO_START_COOKIE]) res.clearCookie(name, { path: "/" });
+}
+
+function logSignIn(signedIn: Awaited<ReturnType<typeof provisionSignIn>>, via: "web" | "app"): void {
+  console.log(
+    JSON.stringify({
+      msg: "workeasy360.sign_in",
+      via,
+      organizationId: signedIn.organizationId,
+      userId: signedIn.userId,
+      organizationCreated: signedIn.organizationCreated,
+      linked: signedIn.linked,
+      roleApplied: signedIn.roleApplied,
+    }),
+  );
 }
 
 function codeFor(error: unknown): SsoErrorCode {

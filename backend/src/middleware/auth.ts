@@ -83,7 +83,9 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     return res.status(403).json({
       error: refused
         ? "HRMS could not confirm your company's access with WorkEasy360. Please try again shortly or contact your administrator."
-        : "Your access to HRMS has ended. Ask an administrator in WorkEasy360.",
+        : access.reason === "no_seat"
+          ? "You don't have an HRMS seat in your organization. Ask an administrator in WorkEasy360 to assign one."
+          : "Your access to HRMS has ended. Ask an administrator in WorkEasy360.",
       code: refused ? "WORKEASY360_ACCESS_UNVERIFIED" : "WORKEASY360_ACCESS_ENDED",
       reason: access.reason,
     });

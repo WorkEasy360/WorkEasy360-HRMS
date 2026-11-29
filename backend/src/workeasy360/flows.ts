@@ -13,6 +13,8 @@ export interface PendingFlow {
   organization: string;
   /** Validated same-site path to land on. */
   next: string;
+  /** Started by the Android app: BASE64URL(SHA-256(the verifier it keeps)); "" for the web. */
+  appChallenge: string;
 }
 
 const idFor = (flowId: string): string => createHash("sha256").update(flowId).digest("hex");
@@ -47,8 +49,15 @@ export async function consumeFlow(flowId: string): Promise<PendingFlow | null> {
   if (!/^[A-Za-z0-9_-]{20,128}$/.test(flowId)) return null;
   const rows = await prisma.$queryRaw<Array<PendingFlow & { expiresAt: Date }>>`
     DELETE FROM "workeasy360_flows" WHERE "id" = ${idFor(flowId)}
-    RETURNING "state", "nonce", "codeVerifier", "organization", "next", "expiresAt"`;
+    RETURNING "state", "nonce", "codeVerifier", "organization", "next", "appChallenge", "expiresAt"`;
   const row = rows[0];
   if (!row || row.expiresAt.getTime() <= Date.now()) return null;
-  return { state: row.state, nonce: row.nonce, codeVerifier: row.codeVerifier, organization: row.organization, next: row.next };
+  return {
+    state: row.state,
+    nonce: row.nonce,
+    codeVerifier: row.codeVerifier,
+    organization: row.organization,
+    next: row.next,
+    appChallenge: row.appChallenge,
+  };
 }

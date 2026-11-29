@@ -10,8 +10,9 @@ import {
   restoreCookieSession,
   SESSION_EXPIRED_EVENT,
   setTokens,
-  workeasy360SignOutUrl,
 } from "./api";
+import { clearAutoSignInMarkers, markSignedOut } from "./auto-sign-in";
+import { listenForAppSignIn, workeasy360SignOut } from "./workeasy360-app";
 import { CurrentUser, Organization } from "./types";
 
 type LoginResult = { mfaRequired: true; mfaToken: string } | { mfaRequired: false };
@@ -66,6 +67,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       })
       .finally(() => setLoading(false));
   }, [refetchUser]);
+
+  // In the Android app: receive the system browser's return from a WorkEasy360 sign-in.
+  useEffect(() => listenForAppSignIn(), []);
+
+  // Any completed sign-in (WorkEasy360 or password) allows automatic sign-in again.
+  useEffect(() => {
+    if (user) clearAutoSignInMarkers();
+  }, [user]);
 
   // apiFetch signals when the refresh token is no longer valid.
   useEffect(() => {
@@ -135,11 +144,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // End the session server-side (its access tokens stop working at once); sign out locally
     // regardless of the result. WorkEasy360 sign-out, if asked for, comes after: it is a page
     // of WorkEasy360's that asks the person to confirm.
+    // Both sign-outs leave the marker first, so the sign-in page is not skipped straight back
+    // into an automatic WorkEasy360 sign-in (auto-sign-in.ts).
+    markSignedOut();
     const ended = endSession();
     clearTokens();
     setUser(null);
     if (options?.workeasy360) {
-      ended.finally(() => window.location.assign(workeasy360SignOutUrl()));
+      // In the app WorkEasy360's session is in the system browser, so its sign-out runs there.
+      ended.finally(() => workeasy360SignOut());
     }
   }, []);
 

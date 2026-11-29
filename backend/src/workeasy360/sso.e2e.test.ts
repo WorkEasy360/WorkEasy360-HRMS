@@ -5,6 +5,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import type { PrismaClient } from "@prisma/client";
 import { createOrganizationWithAdmin } from "../utils/organizationSetup";
+import { challengeFor } from "./appHandoff";
 import { linkOrganization, linkUser, OperatorError, unlinkOrganization } from "./operator";
 import { FakeWorkeasy360, productKeyPair, type AuthorizeOptions, type Identity } from "./testing/fakeProvider";
 import {
@@ -35,6 +36,8 @@ const ORG_ACME = "3f1f6a3e-1f0e-4d6a-9c50-4c0a1c1e0b11"; // created by its first
 const ORG_GLOBEX = "9a8c7d6e-5f4e-4d3c-8b2a-1a0b9c8d7e6f"; // an existing HRMS company, bound by the operator
 const ORG_INITECH = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e"; // existing company: entitlement scenarios
 const ORG_HOOLI = "6c7d8e9f-0a1b-4c2d-9e3f-4a5b6c7d8e9f"; // existing company: read-only scenario
+const ORG_UMBRELLA = "7d8e9f0a-1b2c-4d3e-8f4a-5b6c7d8e9f0a"; // existing company: product_role scenarios
+const ORG_STARK = "8e9f0a1b-2c3d-4e4f-9a5b-6c7d8e9f0a1b"; // created by its first sign-in, with a product_role
 const PASSWORD = "Correct-Horse-42";
 
 const ada: Identity = { sub: "sub-ada", email: "ada@acme.example", name: "Ada Admin", organizationId: ORG_ACME, organizationName: "Acme Corp" };
@@ -53,6 +56,8 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
   let ssoOnly: Api;
   /** An instance with WORKEASY360_LINK_BY_VERIFIED_EMAIL=true (the others keep the default, off). */
   let autoLink: Api;
+  /** An instance with WORKEASY360_DEFAULT_ROLE=Manager (the others keep the default, empty). */
+  let defaultRoleApi: Api;
   let removeKey: () => void;
   const keys = productKeyPair();
   const companies: Record<string, string> = {};
@@ -95,8 +100,9 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
     // Started one after the other: the first seeds the permission catalog.
     one = await startApi(env, portOne);
     two = await startApi(env);
-    ssoOnly = await startApi({ ...env, WORKEASY360_SSO_ONLY: "true" });
+    ssoOnly = await startApi({ ...env, WORKEASY360_SSO_ONLY: "true", WORKEASY360_SIGNUP_URL: "https://store.workeasy360.example/signup" });
     autoLink = await startApi({ ...env, WORKEASY360_LINK_BY_VERIFIED_EMAIL: "true" });
+    defaultRoleApi = await startApi({ ...env, WORKEASY360_DEFAULT_ROLE: "Manager" });
 
     // Existing HRMS companies with password accounts (as live customers have them today).
     companies.globex = await existingCompany("Globex", "globex", "gina@globex.example");
@@ -106,13 +112,15 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
     await linkOrganization(db, "initech", ORG_INITECH);
     companies.hooli = await existingCompany("Hooli", "hooli", "hal@hooli.example");
     await linkOrganization(db, "hooli", ORG_HOOLI);
+    companies.umbrella = await existingCompany("Umbrella", "umbrella", "una@umbrella.example");
+    await linkOrganization(db, "umbrella", ORG_UMBRELLA);
     // Existing people are linked by the operator (an email match alone never links by default).
     await vouch(gina);
     await vouch(ben);
   });
 
   after(async () => {
-    await Promise.all([one?.stop(), two?.stop(), ssoOnly?.stop(), autoLink?.stop()]);
+    await Promise.all([one?.stop(), two?.stop(), ssoOnly?.stop(), autoLink?.stop(), defaultRoleApi?.stop()]);
     await provider?.stop();
     await schema?.drop();
     removeKey?.();
@@ -160,12 +168,13 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
   async function signIn(
     api: Api,
     identity: Identity,
-    options: AuthorizeOptions & { hint?: string; callbackApi?: Api; browser?: Browser; next?: string } = {},
+    options: AuthorizeOptions & { hint?: string; callbackApi?: Api; browser?: Browser; next?: string; appChallenge?: string } = {},
   ): Promise<Landing> {
     const browser = options.browser ?? new Browser();
     const query = new URLSearchParams();
     if (options.hint) query.set("organization", options.hint);
     if (options.next) query.set("next", options.next);
+    if (options.appChallenge) query.set("app_challenge", options.appChallenge);
     const started = await browser.request(`${api.url}/api/auth/workeasy360/start?${query}`);
     assert.equal(started.status, 302, `start answered ${started.status}: ${JSON.stringify(started.body)}`);
     assert.ok(started.location.startsWith(`${provider.issuer}/authorize?`), started.location);
@@ -377,9 +386,17 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
       assert.equal(provider.entitlementCalls.at(-1)?.subject, "sub-ben", "asked for the person");
     });
 
-    it("refuses a sign-in for a person without a seat", async () => {
+    it("refuses a sign-in for a person without a seat, with its own explanation (no_seat)", async () => {
       provider.setPersonAnswer(ORG_GLOBEX, "sub-ben", { decision: "deny", reason: "no_seat" });
-      assert.equal((await signIn(two, ben)).error, "not_entitled");
+      assert.equal((await signIn(two, ben)).error, "no_seat");
+    });
+
+    it("maps WorkEasy360's product_not_entitled / product_no_seat redirects to not_entitled / no_seat", async () => {
+      for (const [error, code] of [["product_not_entitled", "not_entitled"], ["product_no_seat", "no_seat"]]) {
+        const landed = await new Browser().request(`${one.url}/api/auth/callback/workeasy360?error=${error}&state=whatever`);
+        assert.equal(landed.status, 302);
+        assert.equal(landed.location, `${APP}/login?sso_error=${code}`);
+      }
     });
 
     it("ends access (but not the session) when the organization's entitlement ends", async () => {
@@ -539,6 +556,243 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
   });
 
   // --- ending sessions ---------------------------------------------------------------------------
+
+  describe("product_role (ADR-078): applied once, at the first sign-in, never Admin", () => {
+    const rolesOf = async (api: Api, token: string) =>
+      ((await call(api, token, "/api/auth/me")).body as { roles: string[] }).roles.slice().sort();
+    const roleAudits = (userId: string) =>
+      db.auditLog.findMany({ where: { action: "user.workeasy360_role_applied", entityId: userId }, orderBy: { createdAt: "asc" } });
+    let counter = 0;
+    /** An employee HR added (role Employee) and the operator linked; never signed in with WorkEasy360 yet. */
+    async function newEmployee(): Promise<{ identity: Identity; userId: string }> {
+      counter += 1;
+      const email = `person${counter}@umbrella.example`;
+      await addEmployee(companies.umbrella, email, `Person${counter}`, `UMB-${counter}`);
+      const identity: Identity = { sub: `sub-umbrella-${counter}`, email, organizationId: ORG_UMBRELLA };
+      await vouch(identity);
+      const user = await db.user.findFirstOrThrow({ where: { organizationId: companies.umbrella, email } });
+      return { identity, userId: user.id };
+    }
+
+    it("admin -> HR is ADDED to the role HR gave (Employee), audited, and not re-synced at the next sign-in", async () => {
+      const { identity, userId } = await newEmployee();
+      const first = await signedIn(one, identity, { tweak: { extra: { product_role: "admin", organization_roles: ["admin"] } } });
+      assert.deepEqual(await rolesOf(one, first.token), ["Employee", "HR"]);
+      const [audit, ...more] = await roleAudits(userId);
+      assert.equal(more.length, 0);
+      assert.deepEqual(audit.after, { role: "HR", source: "product_role", productRole: "admin", subject: identity.sub, alreadyHeld: false });
+
+      // Later sign-ins: the claim changed (viewer), the roles do not (no re-sync).
+      const second = await signedIn(two, identity, { tweak: { extra: { product_role: "viewer" } } });
+      assert.deepEqual(await rolesOf(two, second.token), ["Employee", "HR"]);
+      assert.equal((await roleAudits(userId)).length, 1);
+    });
+
+    it("member and viewer -> Employee, which HR already gave: nothing changes but the audit says so", async () => {
+      for (const productRole of ["member", "viewer"]) {
+        const { identity, userId } = await newEmployee();
+        const { token } = await signedIn(one, identity, { tweak: { extra: { product_role: productRole } } });
+        assert.deepEqual(await rolesOf(one, token), ["Employee"]);
+        assert.deepEqual((await roleAudits(userId))[0].after, {
+          role: "Employee",
+          source: "product_role",
+          productRole,
+          subject: identity.sub,
+          alreadyHeld: true,
+        });
+      }
+    });
+
+    it("an attempt at Admin (owner, super_admin, Admin, organization_roles owner) grants nothing", async () => {
+      for (const extra of [
+        { product_role: "owner" },
+        { product_role: "super_admin" },
+        { product_role: "Admin" },
+        { organization_roles: ["owner"] },
+        { product_role: "owner", organization_roles: ["owner"] },
+      ]) {
+        const { identity, userId } = await newEmployee();
+        const { token } = await signedIn(one, identity, { tweak: { extra } });
+        assert.deepEqual(await rolesOf(one, token), ["Employee"], JSON.stringify(extra));
+        assert.equal((await roleAudits(userId)).length, 0, JSON.stringify(extra));
+      }
+    });
+
+    it("absent or unknown with WORKEASY360_DEFAULT_ROLE set: the default is added (never Admin)", async () => {
+      for (const extra of [{}, { product_role: "accountant" }, { product_role: "Admin" }]) {
+        const { identity, userId } = await newEmployee();
+        const { token } = await signedIn(defaultRoleApi, identity, { tweak: { extra } });
+        assert.deepEqual(await rolesOf(defaultRoleApi, token), ["Employee", "Manager"], JSON.stringify(extra));
+        assert.equal(((await roleAudits(userId))[0].after as { source: string }).source, "default_role");
+      }
+    });
+
+    it("the company's creator is its Admin because they created it; the claim is not applied to them", async () => {
+      const founder: Identity = { sub: "sub-founder", email: "founder@stark.example", name: "Tony Founder", organizationId: ORG_STARK, organizationName: "Stark" };
+      const { token } = await signedIn(one, founder, { tweak: { extra: { product_role: "member" } } });
+      assert.deepEqual(await rolesOf(one, token), ["Admin"]);
+      const user = await db.user.findFirstOrThrow({ where: { email: "founder@stark.example" } });
+      assert.equal((await roleAudits(user.id)).length, 0);
+    });
+
+    it("the automatic link (WORKEASY360_LINK_BY_VERIFIED_EMAIL=true) applies the role in the link's transaction", async () => {
+      counter += 1;
+      const email = `auto${counter}@umbrella.example`;
+      await addEmployee(companies.umbrella, email, `Auto${counter}`, `UMB-A${counter}`);
+      const identity: Identity = { sub: `sub-umbrella-auto-${counter}`, email, organizationId: ORG_UMBRELLA };
+      const { token } = await signedIn(autoLink, identity, { tweak: { extra: { product_role: "manager" } } });
+      assert.deepEqual(await rolesOf(autoLink, token), ["Employee", "Manager"]);
+    });
+
+    it("two first sign-ins racing apply the role once", async () => {
+      const { identity, userId } = await newEmployee();
+      const options = { tweak: { extra: { product_role: "admin" } } };
+      const [a, b] = await Promise.all([signIn(one, identity, options), signIn(two, identity, options)]);
+      assert.equal(a.error, null);
+      assert.equal(b.error, null);
+      assert.equal((await roleAudits(userId)).length, 1);
+    });
+
+    it("another company's employee with the same claim gets nothing in this company (tenant isolation)", async () => {
+      // Ben's identity is for Globex; a product_role in his token never touches Umbrella.
+      const before = await db.userRole.count({ where: { user: { organizationId: companies.umbrella } } });
+      await signedIn(one, ben, { tweak: { extra: { product_role: "admin" } } });
+      assert.equal(await db.userRole.count({ where: { user: { organizationId: companies.umbrella } } }), before);
+    });
+  });
+
+  describe("the Android app: sign-in in the system browser, handed over to the app (RFC 8252)", () => {
+    const verifier = () => randomBytes(32).toString("base64url");
+    const handOver = (api: Api, browser: Browser, body: Record<string, string>) =>
+      browser.request(`${api.url}/api/auth/workeasy360/app-handoff`, { method: "POST", body: JSON.stringify(body) });
+    /** The system browser's part: start with the challenge, sign in, come back with a code for the app. */
+    async function inTheSystemBrowser(identity: Identity, secret: string, options: Parameters<typeof signIn>[2] = {}) {
+      const landing = await signIn(one, identity, { ...options, appChallenge: challengeFor(secret), next: options.next ?? "/attendance" });
+      const back = new URL(landing.location);
+      return { landing, back, code: back.searchParams.get("code") ?? "" };
+    }
+
+    it("returns to the app with a one-time code, sets no session in the browser, and the app's WebView gets it with its verifier", async () => {
+      const secret = verifier();
+      const { landing, back, code } = await inTheSystemBrowser(ada, secret, { sid: "sid-ada-app" });
+      assert.equal(`${back.protocol}//${back.host}`, "com.workeasy360.hrms://signed-in");
+      assert.equal(landing.error, null);
+      assert.match(code, /^[A-Za-z0-9_-]{43}$/);
+      assert.equal(landing.browser.cookies.get("hrms_session"), undefined, "nothing for the system browser");
+
+      const webView = new Browser();
+      webView.cookies.set("hrms_w360_signed_out", "1");
+      const handed = await handOver(one, webView, { code, verifier: secret });
+      assert.equal(handed.status, 200, JSON.stringify(handed.body));
+      assert.deepEqual(handed.body, { next: "/attendance" });
+      assert.ok(webView.cookies.get("hrms_session"), "the WebView holds the session cookie");
+      assert.equal(webView.cookies.has("hrms_w360_signed_out"), false, "the sign-out marker is cleared");
+      const renewed = await renew(two, webView);
+      assert.equal(renewed.status, 200);
+      assert.equal(renewed.body.signInMethod, "workeasy360");
+      const me = (await call(two, renewed.token, "/api/auth/me")).body as { email: string };
+      assert.equal(me.email, "ada@acme.example");
+
+      // Once only.
+      assert.equal((await handOver(one, new Browser(), { code, verifier: secret })).status, 400);
+    });
+
+    it("a caught code is useless without the app's verifier, and a wrong try burns it", async () => {
+      const secret = verifier();
+      const { code } = await inTheSystemBrowser(ada, secret);
+      const thief = new Browser();
+      assert.equal((await handOver(one, thief, { code, verifier: verifier() })).status, 400);
+      assert.equal(thief.cookies.get("hrms_session"), undefined);
+      assert.equal((await handOver(one, new Browser(), { code, verifier: secret })).status, 400, "burned by the wrong try");
+      for (const body of [{ code }, { verifier: secret }, { code: "x", verifier: secret }, { code, verifier: "short" }]) {
+        assert.equal((await handOver(one, new Browser(), body as Record<string, string>)).status, 400);
+      }
+    });
+
+    it("every check of the web sign-in applies; failures go back to the app with the same codes", async () => {
+      provider.setOrganizationAnswer(ORG_GLOBEX, { decision: "deny", reason: "not_entitled" });
+      const refused = await inTheSystemBrowser(ben, verifier());
+      assert.equal(refused.landing.location, "com.workeasy360.hrms://signed-in?sso_error=not_entitled");
+      const wrong = await inTheSystemBrowser({ ...ada, sub: `sub-${randomUUID()}` }, verifier(), { tweak: { nonce: "not-this-flow" } });
+      assert.equal(wrong.landing.location, "com.workeasy360.hrms://signed-in?sso_error=refused");
+      // WorkEasy360's own refusal (the person cancelled) reaches the app too.
+      const browser = new Browser();
+      const started = await browser.request(`${one.url}/api/auth/workeasy360/start?app_challenge=${challengeFor(verifier())}`);
+      const state = new URL(started.location).searchParams.get("state");
+      const cancelled = await browser.request(`${one.url}/api/auth/callback/workeasy360?error=access_denied&state=${state}`);
+      assert.equal(cancelled.location, "com.workeasy360.hrms://signed-in?sso_error=cancelled");
+    });
+
+    it("refuses a malformed app_challenge without starting anything", async () => {
+      for (const bad of ["", "short", "x".repeat(44), "has+plus/and=equals0000000000000000000000000"]) {
+        const reply = await new Browser().request(`${one.url}/api/auth/workeasy360/start?app_challenge=${encodeURIComponent(bad)}`);
+        assert.equal(reply.status, 302);
+        assert.equal(reply.location, "com.workeasy360.hrms://signed-in?sso_error=refused", bad);
+      }
+    });
+
+    it("a WorkEasy360 sign-out before the hand-over ends that session too (it was opened at the callback)", async () => {
+      const secret = verifier();
+      const { code } = await inTheSystemBrowser(ada, secret, { sid: "sid-ada-app-logout" });
+      assert.equal((await deliver(one, await provider.logoutToken({ sid: "sid-ada-app-logout" }))).status, 200);
+      const webView = new Browser();
+      assert.equal((await handOver(one, webView, { code, verifier: secret })).status, 200);
+      assert.equal((await renew(one, webView)).status, 401, "the ended session cannot be renewed");
+    });
+
+    it("the web sign-in is unchanged: no app_challenge, no hand-over", async () => {
+      const landing = await signIn(one, ada);
+      assert.equal(landing.location, `${APP}/dashboard`);
+      assert.ok(landing.browser.cookies.get("hrms_session"));
+    });
+  });
+
+  describe("direct visit and automatic setup", () => {
+    it("a sign-in clears the sign-out marker and the loop guard the web app set", async () => {
+      const browser = new Browser();
+      browser.cookies.set("hrms_w360_signed_out", "1");
+      browser.cookies.set("hrms_w360_auto", "1");
+      const landing = await signIn(one, ada, { browser });
+      assert.equal(landing.error, null);
+      assert.equal(browser.cookies.has("hrms_w360_signed_out"), false);
+      assert.equal(browser.cookies.has("hrms_w360_auto"), false);
+    });
+
+    it("a failed sign-in leaves them, so the loop guard holds", async () => {
+      const browser = new Browser();
+      browser.cookies.set("hrms_w360_auto", "1");
+      const landing = await signIn(one, ada, { browser, tweak: { nonce: "not-this-flow" } });
+      assert.equal(landing.error, "refused");
+      assert.equal(browser.cookies.get("hrms_w360_auto"), "1");
+    });
+
+    it("the launcher's ?organization= always starts a sign-in, whatever the browser holds", async () => {
+      const browser = new Browser();
+      browser.cookies.set("hrms_w360_signed_out", "1");
+      const started = await browser.request(`${one.url}/api/auth/workeasy360/start?organization=${ORG_ACME}`);
+      assert.equal(started.status, 302);
+      assert.equal(new URL(started.location).searchParams.get("organization"), ORG_ACME);
+    });
+
+    it("API calls are never redirected: no session is a 401", async () => {
+      const reply = await new Browser().request(`${one.url}/api/employees`);
+      assert.equal(reply.status, 401);
+    });
+
+    it("serves /.well-known/workeasy360-sso with the registered addresses and a proof for the challenge", async () => {
+      const reply = await new Browser().request(`${one.url}/.well-known/workeasy360-sso?challenge=${"c".repeat(43)}`);
+      assert.equal(reply.status, 200);
+      const document = reply.body as Record<string, unknown>;
+      assert.equal(document.schema, "workeasy360-sso/1");
+      assert.equal(document.client_id, provider.clientId);
+      assert.equal(document.issuer, provider.issuer);
+      assert.equal(new URL(document.backchannel_logout_uri as string).pathname, "/api/auth/workeasy360/backchannel-logout");
+      assert.equal(typeof document.proof, "string");
+      const jwk = (document.jwks as { keys: Array<Record<string, string>> }).keys[0];
+      assert.equal(jwk.kid, provider.keyId);
+      assert.equal(jwk.d, undefined);
+    });
+  });
 
   describe("back-channel logout", () => {
     it("a valid logout token ends the session: its unexpired access token is refused at once on both instances, and refresh fails", async () => {
@@ -747,6 +1001,41 @@ describe("WorkEasy360 sign-in, sessions and back-channel logout (two API instanc
       assert.equal(config.workeasy360.enabled, true);
       const { token } = await signedIn(ssoOnly, gina);
       assert.equal(await status(ssoOnly, token), 200, "WorkEasy360 sign-in works");
+    });
+
+    it("SSO-only: sign-up, password resets, invites and HRMS 2FA are WorkEasy360's alone", async () => {
+      const config = (await new Browser().request(`${ssoOnly.url}/api/auth/config`)).body as {
+        registrationEnabled: boolean;
+        emailEnabled: boolean;
+        workeasy360: { signupUrl: string };
+      };
+      assert.equal(config.registrationEnabled, false);
+      assert.equal(config.emailEnabled, false);
+      assert.equal(config.workeasy360.signupUrl, "https://store.workeasy360.example/signup");
+
+      const anonymous: Array<[string, Record<string, unknown>]> = [
+        ["/api/auth/register", { organizationName: "Evil", organizationSlug: "evil", firstName: "E", lastName: "V", email: "e@evil.example", password: PASSWORD }],
+        ["/api/auth/forgot-password", { organizationSlug: "globex", email: "gina@globex.example" }],
+        ["/api/auth/password-token", { token: "x".repeat(40) }],
+        ["/api/auth/reset-password", { token: "x".repeat(40), newPassword: PASSWORD }],
+        ["/api/auth/2fa/login-verify", { mfaToken: "x", token: "123456" }],
+      ];
+      for (const [path, body] of anonymous) {
+        const reply = await new Browser().request(`${ssoOnly.url}${path}`, { method: "POST", body: JSON.stringify(body) });
+        assert.equal(reply.status, 403, path);
+        assert.equal((reply.body as { code: string }).code, "PASSWORD_SIGN_IN_DISABLED", path);
+      }
+      assert.equal(await db.organization.count({ where: { slug: "evil" } }), 0, "no company is created by an HRMS sign-up");
+
+      // A WorkEasy360 session of an HR admin: nothing to invite, reset or set up in HRMS.
+      const { token } = await signedIn(ssoOnly, gina);
+      const benEmployee = await db.employee.findFirstOrThrow({ where: { organizationId: companies.globex, user: { email: "ben@globex.example" } } });
+      for (const path of [`/api/employees/${benEmployee.id}/invite`, `/api/employees/${benEmployee.id}/reset-password`]) {
+        assert.equal((await call(ssoOnly, token, path, { method: "POST" })).status, 409, path);
+      }
+      for (const path of ["/api/auth/2fa/setup", "/api/auth/2fa/verify", "/api/auth/change-password"]) {
+        assert.equal((await call(ssoOnly, token, path, { method: "POST", body: {} })).status, 403, path);
+      }
     });
   });
 

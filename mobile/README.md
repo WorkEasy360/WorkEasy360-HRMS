@@ -2,12 +2,13 @@
 
 An Android app (APK) for WorkEasy360 HRMS, built with [Capacitor](https://capacitorjs.com).
 The app is a native shell that opens the live web app at
-`https://52-66-103-213.sslip.io`, so:
+`https://hrms.workeasy360.com`, so:
 
 - **Web changes need no new APK.** Deploy the web app as usual; every installed
   app shows the change the next time it opens.
 - **Rebuild the APK only** when something in `mobile/` changes: the app name,
-  icon, splash screen, server address, or a Capacitor upgrade.
+  icon, splash screen, server address, a Capacitor plugin or upgrade, or the
+  manifest (such as the WorkEasy360 sign-in return).
 
 The phone screens themselves (welcome, home, attendance, employees, payslip,
 the green app bar and bottom navigation) live in the web app, under
@@ -23,10 +24,12 @@ serve phone browsers.
 | `android/` | The Android project. Icons and splash were generated from `frontend/src/ui/assets/logo.png` |
 | `../.github/workflows/android.yml` | Builds and signs the APK on GitHub |
 
-**Sign-in.** The app signs in with HRMS passwords. "Continue with WorkEasy360" is hidden inside
-the app until it opens WorkEasy360 in the system browser and receives the result through an App
-Link (RFC 8252); what that takes is in [`docs/workeasy360-sso.md`](../docs/workeasy360-sso.md#the-android-app).
-Keep `WORKEASY360_SSO_ONLY` off until then, or app users are locked out.
+**Sign-in.** Sign-up, sign-in and sign-out are WorkEasy360's, exactly as on the web, and run in
+the system browser (Chrome Custom Tabs). The browser comes back to the app through
+`com.workeasy360.hrms://signed-in` (the intent filter in `AndroidManifest.xml`) with a one-time
+code that only this app's verifier can redeem. See
+[`docs/workeasy360-sso.md`](../docs/workeasy360-sso.md#the-android-app). This needs the APK with
+`@capacitor/browser` and `@capacitor/app`; an older APK's sign-in page asks for the update.
 
 Downloads inside the app (payslip PDF, documents, CSV) open the Android share
 sheet, because a WebView can't save `<a download>` links. See

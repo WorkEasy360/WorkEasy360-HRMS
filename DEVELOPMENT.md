@@ -6,7 +6,7 @@ Everything you need to change WorkEasy360 HRMS and ship it. Production details l
 
 | | |
 |---|---|
-| **Live site** | https://52-66-103-213.sslip.io (API under `/api`, health at `/api/health`) |
+| **Live site** | https://hrms.workeasy360.com (API under `/api`, health at `/api/health`) |
 | **Repository** | https://github.com/WorkEasy360/WorkEasy360-HRMS, branch `main` |
 | **Deploy** | Push to `main`. GitHub Actions builds the images and rolls them out to the EC2 host (about 2–3 min). |
 | **Stack** | Backend: Express + TypeScript + Prisma 5 (PostgreSQL). Frontend: Next.js 16 + React 19 + Tailwind 4. |
@@ -160,7 +160,7 @@ How it works (details: [deploy/README.md](./deploy/README.md)):
 
 **GitHub settings** (Settings → Secrets and variables → Actions):
 - Secrets: `EC2_HOST` = `52.66.103.213`, `EC2_USER` = `ubuntu`, `EC2_SSH_KEY` = the GitHub-only deploy key
-- Variable: `DOMAIN` = `52-66-103-213.sslip.io`
+- The public hostname `hrms.workeasy360.com` is set in `.github/workflows/deploy.yml` (`PUBLIC_DOMAIN`), not in a repository variable. It is served through Cloudflare; the server's own `deploy/.env` `DOMAIN` names nginx's certificate.
 
 **Rollback:** Actions → Deploy → pick an older successful run → Re-run all jobs.
 

@@ -9,6 +9,8 @@ import { errorMessage, useFeedback } from "@/components/feedback";
 import { PasswordInput, PasswordStrength, passwordIssues } from "@/components/PasswordInput";
 import { Button, ErrorBanner } from "@/ui";
 import { apiFetch } from "@/lib/api";
+import { useAppConfig } from "@/lib/use-app-config";
+import { CentralPassword, isCentralOnly } from "@/components/CentralAccount";
 
 type TokenInfo = { purpose: "INVITE" | "RESET"; email: string; organizationSlug: string; organizationName: string };
 
@@ -16,6 +18,7 @@ type TokenInfo = { purpose: "INVITE" | "RESET"; email: string; organizationSlug:
 export default function ResetPasswordPage() {
   const router = useRouter();
   const { toast } = useFeedback();
+  const config = useAppConfig();
   // Read once on first client render (effects may run twice in development).
   const [token] = useState<string | null>(() =>
     typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("token"),
@@ -63,6 +66,9 @@ export default function ResetPasswordPage() {
       setSubmitting(false);
     }
   }
+
+  // Passwords are WorkEasy360's alone: an old invite or reset link lands here.
+  if (isCentralOnly(config)) return <CentralPassword />;
 
   if (linkError) {
     return (

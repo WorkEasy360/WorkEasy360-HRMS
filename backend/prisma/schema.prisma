@@ -248,11 +248,30 @@ model Workeasy360Flow {
   organization String   @default("")
   /// Validated same-site path to land on after sign-in.
   next         String   @default("/dashboard")
+  /// A sign-in started by the Android app: BASE64URL(SHA-256(verifier the app keeps)), or empty.
+  appChallenge String   @default("")
   createdAt    DateTime @default(now())
   expiresAt    DateTime
 
   @@index([expiresAt])
   @@map("workeasy360_flows")
+}
+
+/// The hand-over of a finished app sign-in from the system browser to the app (appHandoff.ts):
+/// one use, two minutes, and only with the verifier whose challenge the app sent at the start.
+model Workeasy360AppHandoff {
+  /// SHA-256 of the one-time code (the code itself is never stored).
+  id           String   @id
+  appChallenge String
+  /// The session the callback opened; the app receives its refresh token.
+  sessionId    String
+  userId       String
+  next         String   @default("/dashboard")
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@index([expiresAt])
+  @@map("workeasy360_app_handoffs")
 }
 
 /// Back-channel logout tokens accepted, so each `jti` is acted on once.

@@ -343,7 +343,14 @@ router.get("/config", (_req, res) => {
     emailEnabled: passwordSignIn && isEmailEnabled(),
     registrationEnabled: passwordSignIn && registrationOpen(),
     passwordSignIn,
-    workeasy360: { enabled: workeasy360.configured, signOut: workeasy360.signOutAvailable },
+    workeasy360: {
+      enabled: workeasy360.configured,
+      signOut: workeasy360.signOutAvailable,
+      // Where the "no access" / "no seat" pages send people (empty: no link).
+      storeUrl: workeasy360.configured ? workeasy360.storeUrl : "",
+      // Sign-up is WorkEasy360's: where "Create an account" goes (empty: through /login).
+      signupUrl: workeasy360.configured ? workeasy360.signupUrl : "",
+    },
   });
 });
 
@@ -425,7 +432,7 @@ router.get("/me", requireAuth, async (req, res) => {
   });
 });
 
-router.post("/2fa/setup", requireAuth, async (req, res) => {
+router.post("/2fa/setup", passwordSignInAllowed, requireAuth, async (req, res) => {
   const user = await prisma.user.findUniqueOrThrow({ where: { id: req.user!.sub } });
   // Two-step verification here guards the password sign-in; WorkEasy360 has its own.
   if (!user.passwordHash) return res.status(400).json({ error: NO_PASSWORD });
@@ -442,7 +449,7 @@ router.post("/2fa/setup", requireAuth, async (req, res) => {
 
 const verifySchema = z.object({ token: totpCode });
 
-router.post("/2fa/verify", requireAuth, async (req, res) => {
+router.post("/2fa/verify", passwordSignInAllowed, requireAuth, async (req, res) => {
   const parsed = verifySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 

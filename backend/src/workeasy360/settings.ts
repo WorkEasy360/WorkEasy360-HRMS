@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
+import { ASSIGNABLE_ROLES, type AssignableRole } from "./roleNames";
 
 /**
  * WorkEasy360 Accounts sign-in configuration, read from the environment. The names are
@@ -23,6 +24,16 @@ import { isIPv4 } from "node:net";
  *                                         unlinked account with the verified address (audited).
  *                                         Default off: that sign-in is refused (account_conflict)
  *                                         and an operator links the account with `link-user`.
+ *   WORKEASY360_DEFAULT_ROLE              HR, Manager or Employee: the HRMS role added at a person's
+ *                                         first WorkEasy360 sign-in when the ID token carries no
+ *                                         usable `product_role` (roles.ts). Empty (the default): no
+ *                                         role is added, which is today's behaviour. Never Admin.
+ *   WORKEASY360_STORE_URL                 the WorkEasy360 Store (https), linked from the "no access"
+ *                                         and "no seat" pages. Empty: no link.
+ *   WORKEASY360_SIGNUP_URL                where "Create an account" goes (https): sign-up is
+ *                                         WorkEasy360's, never HRMS's. Empty: the Store URL; with
+ *                                         neither, HRMS's /register sends people to /login, whose
+ *                                         "Continue with WorkEasy360" reaches the central sign-in.
  *
  * Nothing here is cached: tests and operators change the environment, and reading a few
  * variables per request is free. The private key is read when it is needed.
@@ -94,6 +105,20 @@ export const workeasy360 = {
   get linkByVerifiedEmail(): boolean {
     return env("WORKEASY360_LINK_BY_VERIFIED_EMAIL").toLowerCase() === "true";
   },
+  /** WORKEASY360_DEFAULT_ROLE as written (validated by roles.ts and configurationProblems). */
+  get defaultRole(): string {
+    return env("WORKEASY360_DEFAULT_ROLE");
+  },
+  /** The WorkEasy360 Store, for the "no access" pages; "" when not set or not a usable URL. */
+  get storeUrl(): string {
+    const value = env("WORKEASY360_STORE_URL");
+    return value && isAcceptableUrl(value) ? value : "";
+  },
+  /** WorkEasy360's sign-up (WORKEASY360_SIGNUP_URL, else the Store); "" when neither is usable. */
+  get signupUrl(): string {
+    const value = env("WORKEASY360_SIGNUP_URL");
+    return value && isAcceptableUrl(value) ? value : this.storeUrl;
+  },
   /** Everything a sign-in needs is present (says nothing about whether the provider answers). */
   get configured(): boolean {
     return Boolean(
@@ -145,6 +170,15 @@ export function configurationProblems(): string[] {
   );
   const problems: string[] = [];
   if (s.ssoOnly && !s.configured) problems.push("WORKEASY360_SSO_ONLY=true needs the WorkEasy360 sign-in to be configured");
+  if (s.defaultRole && !ASSIGNABLE_ROLES.includes(s.defaultRole as AssignableRole)) {
+    problems.push(`WORKEASY360_DEFAULT_ROLE must be one of ${ASSIGNABLE_ROLES.join(", ")} (or empty)`);
+  }
+  if (env("WORKEASY360_STORE_URL") && !s.storeUrl) {
+    problems.push("WORKEASY360_STORE_URL must be https (http only for a loopback host outside production)");
+  }
+  if (env("WORKEASY360_SIGNUP_URL") && !isAcceptableUrl(env("WORKEASY360_SIGNUP_URL"))) {
+    problems.push("WORKEASY360_SIGNUP_URL must be https (http only for a loopback host outside production)");
+  }
   if (!anySet) return problems;
   if (!s.configured) {
     problems.push(

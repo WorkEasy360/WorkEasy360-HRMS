@@ -449,6 +449,17 @@ function ResetPasswordCard({ employeeId, name }: { employeeId: string; name: str
   const [busy, setBusy] = useState(false);
 
   if (!hasPermission("employee:write") || user?.employee?.id === employeeId) return null;
+  if (config?.passwordSignIn === false) {
+    // Sign-in and passwords are WorkEasy360's alone: HR has nothing to invite or reset here.
+    return (
+      <Card className="p-6">
+        <h2 className="text-sm font-semibold text-heading">Account access</h2>
+        <p className="mt-1 text-sm text-secondary">
+          {name} signs in with WorkEasy360 using their work email. Passwords, resets and seats are managed in WorkEasy360.
+        </p>
+      </Card>
+    );
+  }
   const byEmail = config?.emailEnabled ?? false;
 
   async function invite() {

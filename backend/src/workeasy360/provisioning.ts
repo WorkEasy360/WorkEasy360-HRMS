@@ -6,6 +6,7 @@ import { enforceDueExit } from "../utils/employeeExit";
 import { createOrganizationWithAdmin } from "../utils/organizationSetup";
 import type { VerifiedIdToken } from "./client";
 import { SsoRefusal } from "./errors";
+import { applyFirstSignInRole, roleForFirstSignIn } from "./roles";
 import { workeasy360 } from "./settings";
 import { UUID } from "./uuid";
 
@@ -17,6 +18,8 @@ export interface SignedIn {
   organizationCreated: boolean;
   /** This sign-in linked an existing HRMS account to the WorkEasy360 identity. */
   linked: boolean;
+  /** The HRMS role this first sign-in added from `product_role` or the default (roles.ts), if any. */
+  roleApplied: string | null;
 }
 
 /**
@@ -39,6 +42,9 @@ export interface SignedIn {
  * - Linking never touches the password: password sign-in keeps working until
  *   WORKEASY360_SSO_ONLY=true switches it off (docs/workeasy360-sso.md).
  * - Roles and permissions are the account's own HRMS roles; nothing is authorized on `sub`.
+ *   At a person's FIRST WorkEasy360 sign-in (an automatic link, or the first sign-in after an
+ *   operator's link-user), the role `product_role` maps to is ADDED to them (roles.ts): never
+ *   Admin, never replacing what HR gave them, and never re-synced at a later sign-in.
  */
 export async function provisionSignIn(claims: VerifiedIdToken, issuer: string): Promise<SignedIn> {
   const binding = claims.organization_id.toLowerCase();
@@ -98,7 +104,8 @@ async function createOrganization(claims: VerifiedIdToken, issuer: string, bindi
     entityId: created.organization.id,
     after: { workeasy360OrganizationId: binding },
   });
-  return { userId: created.user.id, organizationId: created.organization.id, organizationCreated: true, linked: false };
+  // The creator is the company's Admin because they created it - never because of a claim.
+  return { userId: created.user.id, organizationId: created.organization.id, organizationCreated: true, linked: false, roleApplied: null };
 }
 
 async function signInToOrganization(organizationId: string, claims: VerifiedIdToken, issuer: string): Promise<SignedIn> {
@@ -108,12 +115,26 @@ async function signInToOrganization(organizationId: string, claims: VerifiedIdTo
   // 1. A known WorkEasy360 identity in this company: the same person, whatever their address is now.
   const identity = await prisma.externalIdentity.findUnique({
     where: { issuer_subject_organizationId: { issuer, subject, organizationId } },
-    select: { id: true, userId: true },
+    select: { id: true, userId: true, lastLoginAt: true },
   });
   if (identity) {
     await assertActive(identity.userId);
-    await prisma.externalIdentity.update({ where: { id: identity.id }, data: { lastLoginAt: new Date(), email } });
-    return { userId: identity.userId, organizationId, organizationCreated: false, linked: false };
+    if (identity.lastLoginAt) {
+      // A returning person: their roles are HRMS's own; the claim is not re-synced.
+      await prisma.externalIdentity.update({ where: { id: identity.id }, data: { lastLoginAt: new Date(), email } });
+      return { userId: identity.userId, organizationId, organizationCreated: false, linked: false, roleApplied: null };
+    }
+    // The first sign-in of an operator-linked identity: the membership starts now, so the role
+    // is applied now. Claimed with a conditional update, so two racing tabs apply it once.
+    const roleApplied = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.externalIdentity.updateMany({
+        where: { id: identity.id, lastLoginAt: null },
+        data: { lastLoginAt: new Date(), email },
+      });
+      if (claimed.count === 0) return null;
+      return applyFirstSignInRole(tx, { organizationId, userId: identity.userId, decision: roleForFirstSignIn(claims), subject });
+    });
+    return { userId: identity.userId, organizationId, organizationCreated: false, linked: false, roleApplied };
   }
 
   // 2. First WorkEasy360 sign-in of this person here. The lookup is scoped to the company bound to
@@ -137,12 +158,12 @@ async function signInToOrganization(organizationId: string, claims: VerifiedIdTo
     throw new SsoRefusal("email_unverified", "an automatic link needs a verified address");
   }
   await assertActive(user.id);
-  await prisma.$transaction([
-    prisma.externalIdentity.create({
+  const roleApplied = await prisma.$transaction(async (tx) => {
+    await tx.externalIdentity.create({
       data: { organizationId, userId: user.id, issuer, subject, email, lastLoginAt: new Date() },
-    }),
+    });
     // In the same transaction: an automatic link without its audit record never happens.
-    prisma.auditLog.create({
+    await tx.auditLog.create({
       data: {
         organizationId,
         actorUserId: user.id,
@@ -151,9 +172,10 @@ async function signInToOrganization(organizationId: string, claims: VerifiedIdTo
         entityId: user.id,
         after: { issuer, subject, email, workeasy360OrganizationId: claims.organization_id.toLowerCase(), via: "automatic" },
       },
-    }),
-  ]);
-  return { userId: user.id, organizationId, organizationCreated: false, linked: true };
+    });
+    return applyFirstSignInRole(tx, { organizationId, userId: user.id, decision: roleForFirstSignIn(claims), subject });
+  });
+  return { userId: user.id, organizationId, organizationCreated: false, linked: true, roleApplied };
 }
 
 /** A recorded exit takes effect now if its date has come; a deactivated account is refused. */

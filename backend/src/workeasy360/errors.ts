@@ -13,6 +13,7 @@ export type SsoErrorCode =
   | "organization_missing" // the ID token carries no organization_id
   | "email_unverified" // no verified email address in the ID token
   | "not_entitled" // the organization (or person) may not use HRMS
+  | "no_seat" // the organization has HRMS but this person holds no seat
   | "access_unverified" // WorkEasy360 refused this product's own client
   | "organization_not_linked" // no company is bound to the WorkEasy360 organization
   | "not_enrolled" // the company has no employee with this address
@@ -37,6 +38,8 @@ export function codeForProviderError(error: string): SsoErrorCode {
       return "cancelled";
     case "product_not_entitled":
       return "not_entitled";
+    case "product_no_seat":
+      return "no_seat";
     case "temporarily_unavailable":
     case "server_error":
       return "unavailable";

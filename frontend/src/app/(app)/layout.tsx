@@ -28,6 +28,9 @@ import { ACCOUNT_NAV, findNavItem, isAdminView, mainNav, mobileNav, phoneTitle, 
 import { usePendingApprovals, type PendingCounts } from "@/lib/use-pending-approvals";
 import { apiFetch } from "@/lib/api";
 import { useAppConfig } from "@/lib/use-app-config";
+import { mayStartAutomatically, startAutomatically } from "@/lib/auto-sign-in";
+import { isNativeApp } from "@/lib/native";
+import { appSignInSupported, continueWithWorkeasy360 } from "@/lib/workeasy360-app";
 import type { Organization } from "@/lib/types";
 import { Avatar, IconButton, Lockup, ThemeToggle } from "@/ui";
 
@@ -36,6 +39,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const config = useAppConfig();
   // A WorkEasy360 session may also end the WorkEasy360 sign-in (RP-initiated logout).
   const offerWorkeasy360SignOut = user?.signInMethod === "workeasy360" && Boolean(config?.workeasy360?.signOut);
+  // WorkEasy360 is the only way in: security (password, 2FA) is managed there, not here.
+  const centralOnly = config?.passwordSignIn === false;
   const router = useRouter();
   const pathname = usePathname();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -53,10 +58,17 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   }, [user]);
 
   useEffect(() => {
-    if (!loading && !user) {
-      router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+    if (loading || user) return;
+    // Wait for the server's capabilities: they decide whether a direct visit signs in by itself.
+    if (config === null) return;
+    // In the app the same rule applies, through the system browser; an older APK without the
+    // browser plugin cannot, and shows the sign-in page (which asks for the update) instead.
+    if (mayStartAutomatically(config) && (!isNativeApp() || appSignInSupported())) {
+      startAutomatically(pathname, (next) => void continueWithWorkeasy360(next));
+      return;
     }
-  }, [loading, user, router, pathname]);
+    router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+  }, [loading, user, router, pathname, config]);
 
   // Close overlays on navigation (adjusting state during render, not in an effect).
   const [lastPath, setLastPath] = useState(pathname);
@@ -246,10 +258,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
                     ))}
                     <MenuLink
                       href="/settings?tab=account"
-                      icon={user.totpEnabled || user.hasPassword === false ? ShieldCheck : ShieldOff}
+                      icon={user.totpEnabled || user.hasPassword === false || centralOnly ? ShieldCheck : ShieldOff}
                       label={
                         // An account without an HRMS password secures its sign-in in WorkEasy360.
-                        user.totpEnabled || user.hasPassword === false ? "Account & security" : "Account & security · turn on 2FA"
+                        user.totpEnabled || user.hasPassword === false || centralOnly ? "Account & security" : "Account & security · turn on 2FA"
                       }
                     />
                     <hr className="c-menu-sep" />
@@ -327,7 +339,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
                   <NavLink key={item.href} item={item} active={item.href === activeItem?.href} />
                 ))}
               <Link href="/settings?tab=account" className="c-nav-item">
-                {user.totpEnabled || user.hasPassword === false ? <ShieldCheck strokeWidth={2} aria-hidden /> : <ShieldOff strokeWidth={2} aria-hidden />}
+                {user.totpEnabled || user.hasPassword === false || centralOnly ? <ShieldCheck strokeWidth={2} aria-hidden /> : <ShieldOff strokeWidth={2} aria-hidden />}
                 Account &amp; security
               </Link>
               <div className="flex items-center justify-between px-3 py-2 text-sm text-body">

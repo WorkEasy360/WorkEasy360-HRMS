@@ -7,8 +7,11 @@ import { AuthShell } from "@/components/AuthShell";
 import { errorMessage } from "@/components/feedback";
 import { Button, ErrorBanner } from "@/ui";
 import { apiFetch } from "@/lib/api";
+import { useAppConfig } from "@/lib/use-app-config";
+import { CentralPassword, isCentralOnly } from "@/components/CentralAccount";
 
 export default function ForgotPasswordPage() {
+  const config = useAppConfig();
   const [organizationSlug, setOrganizationSlug] = useState("");
   const [email, setEmail] = useState("");
   const [sent, setSent] = useState(false);
@@ -39,6 +42,8 @@ export default function ForgotPasswordPage() {
       setSubmitting(false);
     }
   }
+
+  if (isCentralOnly(config)) return <CentralPassword />;
 
   const back = (
     <Link href="/login" className="flex items-center justify-center gap-1 text-sm text-secondary hover:text-heading">

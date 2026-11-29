@@ -9,7 +9,7 @@ export type AppConfig = {
   /** False when WorkEasy360 is the only way in (WORKEASY360_SSO_ONLY). */
   passwordSignIn?: boolean;
   /** "Continue with WorkEasy360", and whether WorkEasy360 sign-out is offered. */
-  workeasy360?: { enabled: boolean; signOut: boolean };
+  workeasy360?: { enabled: boolean; signOut: boolean; storeUrl?: string; signupUrl?: string };
 };
 
 // Fetched once per page load and shared by every caller.

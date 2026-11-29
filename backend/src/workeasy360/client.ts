@@ -1,4 +1,4 @@
-import { createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
+import { createPrivateKey, createPublicKey, randomUUID, type KeyObject } from "node:crypto";
 import { SsoRefusal, Workeasy360Error } from "./errors";
 import { libraries, type Jose, type Oidc } from "./esm";
 import { isAcceptableUrl, privateKeyPem, workeasy360 } from "./settings";
@@ -54,6 +54,23 @@ export interface VerifiedIdToken {
   /** The WorkEasy360 sign-in, present once a back-channel logout URI is registered (ADR-069). */
   sid?: string;
   aal?: number;
+  /** ADR-078, under the `organization` scope: read only through roles.ts (validated there). */
+  product_role?: unknown;
+  /** ADR-078: informational only. HRMS never grants anything from it. */
+  organization_roles?: unknown;
+}
+
+/** ADR-074 section 3: the key-possession proof in /.well-known/workeasy360-sso. */
+export const SETUP_PROOF_TYPE = "w360-sso-setup+jwt";
+/** The platform accepts at most 300 s; the reference connector issues 120 s. */
+export const SETUP_PROOF_LIFETIME_SECONDS = 120;
+
+export interface PublicSigningJwk {
+  kty: string;
+  kid: string;
+  alg: "RS256" | "ES256";
+  use: "sig";
+  [member: string]: string;
 }
 
 export interface VerifiedLogoutToken {
@@ -141,6 +158,40 @@ export class Workeasy360Client {
       throw error;
     });
     return this.signingKey;
+  }
+
+  /**
+   * The PUBLIC half of the client key as a JWK, for /.well-known/workeasy360-sso. Built from the
+   * public key object, so no private member (d, p, q, ...) can ever be in it.
+   */
+  async publicJwk(): Promise<PublicSigningJwk> {
+    const key = await this.key();
+    const exported = createPublicKey(key.node).export({ format: "jwk" }) as Record<string, string>;
+    const publicMembers = key.alg === "RS256" ? ["kty", "n", "e"] : ["kty", "crv", "x", "y"];
+    const jwk: Record<string, string> = {};
+    for (const member of publicMembers) jwk[member] = exported[member];
+    return { ...jwk, kty: jwk.kty, kid: this.keyId, alg: key.alg, use: "sig" };
+  }
+
+  /**
+   * The automatic-setup proof (ADR-074 section 3): a JWT signed with the client key, `typ`
+   * w360-sso-setup+jwt, iss = sub = client id, aud `<issuer>/sso-setup` (never the token
+   * endpoint, so it can never serve as a client assertion), nonce = the platform's challenge,
+   * 120 s of life.
+   */
+  async setupProof(challenge: string): Promise<string> {
+    const { jose } = await libraries();
+    const key = await this.key();
+    const now = Math.floor(Date.now() / 1000);
+    return new jose.SignJWT({ nonce: challenge })
+      .setProtectedHeader({ alg: key.alg, typ: SETUP_PROOF_TYPE, kid: this.keyId })
+      .setIssuer(this.clientId)
+      .setSubject(this.clientId)
+      .setAudience(`${this.issuer}/sso-setup`)
+      .setIssuedAt(now)
+      .setExpirationTime(now + SETUP_PROOF_LIFETIME_SECONDS)
+      .setJti(randomUUID())
+      .sign(key.crypto);
   }
 
   /** The discovered configuration; refetched after an hour, and after a failure. */
