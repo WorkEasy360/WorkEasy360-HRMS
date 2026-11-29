@@ -48,12 +48,35 @@ api ──> Amazon SES (ap-south-1), via the EC2 instance role
 `.github/workflows/deploy.yml` runs on every push to `main` (or by hand: Actions → Deploy → Run workflow). Deploys run one at a time.
 
 - **Secrets** (Settings → Secrets and variables → Actions → Secrets):
-  - `EC2_HOST`: the Elastic IP
+  - `EC2_HOST`: the tunnel's SSH hostname (below), or the Elastic IP for direct SSH
   - `EC2_USER`: `ubuntu`
   - `EC2_SSH_KEY`: the deploy private key, the whole file including the BEGIN/END lines
-- **Variable** (same page → Variables): `DOMAIN`, the public hostname. It is baked into the web bundle, so changing it means re-running the workflow.
+  - `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`: the Cloudflare Access service token (tunnel only)
+  - `EC2_KNOWN_HOSTS` (optional, tunnel only): the server's host key line, which pins it
+- **Public hostname:** `hrms.workeasy360.com`, fixed in `deploy.yml` (`PUBLIC_DOMAIN`) and baked into the web bundle.
 - **Deploy key:** an ed25519 key used only by GitHub. Its `.pub` is in `~/.ssh/authorized_keys` on the host. Password SSH login is off.
-- **Security group:** port 22 must accept `0.0.0.0/0`, because GitHub's runners have no fixed IPs.
+
+#### Through the Cloudflare Tunnel (no open inbound port)
+
+The site is served through a Cloudflare Tunnel, so the server needs no inbound port. The deploy's
+SSH uses the same tunnel. When `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set,
+the workflow installs a pinned `cloudflared` on the runner and connects with
+`ProxyCommand cloudflared access ssh`. Set up once in Cloudflare Zero Trust:
+
+1. **Networks → Tunnels →** the tunnel serving `hrms.workeasy360.com` → **Public Hostname → Add**:
+   `ssh-hrms.workeasy360.com`, service type **SSH**, URL `localhost:22`.
+2. **Access → Applications → Add → Self-hosted** for `ssh-hrms.workeasy360.com`, with a policy
+   whose action is **Service Auth** and whose include rule is the service token from step 3.
+3. **Access → Service Auth → Create Service Token.** Put its Client ID and Secret into the two
+   secrets above, and set `EC2_HOST` to `ssh-hrms.workeasy360.com`.
+
+`sshd` must run on the server (`sudo systemctl enable --now ssh`). Port 22 can stay closed in the
+security group.
+
+#### Direct SSH
+
+Without the two Cloudflare secrets the workflow connects straight to `EC2_HOST`, and port 22 in the
+security group must accept `0.0.0.0/0`, because GitHub's runners have no fixed IPs.
 
 The host logs in to GHCR with the workflow's own short-lived token during the rollout and logs out afterwards, so no registry credentials are stored on the host.
 

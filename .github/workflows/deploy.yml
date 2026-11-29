@@ -88,16 +88,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Two ways in (deploy/README.md, "Deploying from GitHub"):
+      # - Cloudflare Tunnel, when CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are set: EC2_HOST is
+      #   the tunnel's SSH hostname (e.g. ssh-hrms.workeasy360.com), reached through Cloudflare Access
+      #   with a service token, so the server needs no open inbound port. EC2_KNOWN_HOSTS (optional)
+      #   pins the server's host key; without it the key is accepted on first use, inside the
+      #   Access-authenticated tunnel.
+      # - Direct SSH otherwise: EC2_HOST is the server's address and port 22 must be open.
       - name: Configure SSH
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -T 20 -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          test -s ~/.ssh/known_hosts || { echo "::error::Could not reach $EC2_HOST on port 22 (security group must allow 0.0.0.0/0 on 22)"; exit 1; }
+          if [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ]; then
+            # cloudflared, pinned and checked against the checksum in its release notes.
+            curl -fsSL -o "$RUNNER_TEMP/cloudflared.deb" \
+              https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64.deb
+            echo "5305dbaf62984e92e7daa29cdd6a35a4797edc23385d4c5b8422ff97eb96a19b  $RUNNER_TEMP/cloudflared.deb" | sha256sum -c -
+            sudo dpkg -i "$RUNNER_TEMP/cloudflared.deb" >/dev/null
+            # The service token reaches cloudflared through the environment, never a file or argv.
+            echo "TUNNEL_SERVICE_TOKEN_ID=$CF_ACCESS_CLIENT_ID" >> "$GITHUB_ENV"
+            echo "TUNNEL_SERVICE_TOKEN_SECRET=$CF_ACCESS_CLIENT_SECRET" >> "$GITHUB_ENV"
+            if [ -n "$EC2_KNOWN_HOSTS" ]; then
+              printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+              checking=yes
+            else
+              checking=accept-new
+            fi
+            cat > ~/.ssh/config <<EOF
+          Host $EC2_HOST
+            User $EC2_USER
+            IdentityFile ~/.ssh/deploy_key
+            ProxyCommand cloudflared access ssh --hostname %h
+            StrictHostKeyChecking $checking
+            ServerAliveInterval 30
+          EOF
+            chmod 600 ~/.ssh/config
+            TUNNEL_SERVICE_TOKEN_ID="$CF_ACCESS_CLIENT_ID" TUNNEL_SERVICE_TOKEN_SECRET="$CF_ACCESS_CLIENT_SECRET" \
+              ssh -o ConnectTimeout=30 "$EC2_USER@$EC2_HOST" true \
+              || { echo "::error::Could not reach $EC2_HOST through the Cloudflare Tunnel (public hostname ssh://localhost:22, an Access application with a Service Auth policy, the service token, and the deploy key in ~/.ssh/authorized_keys)"; exit 1; }
+            echo "Connected through the Cloudflare Tunnel."
+          else
+            ssh-keyscan -T 20 -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+            test -s ~/.ssh/known_hosts || { echo "::error::Could not reach $EC2_HOST on port 22 (security group must allow 0.0.0.0/0 on 22, or set up the Cloudflare Tunnel: deploy/README.md)"; exit 1; }
+          fi
 
       - name: Ship deploy files and migrations
         env:
