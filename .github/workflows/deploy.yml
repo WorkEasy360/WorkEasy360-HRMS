@@ -44,6 +44,8 @@ env:
 jobs:
   check:
     name: Typecheck & lint
+    # Only the WorkEasy360 repository deploys; copies of it (e.g. a personal backup) never try.
+    if: github.repository == 'WorkEasy360/WorkEasy360-HRMS'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
