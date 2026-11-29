@@ -45,38 +45,31 @@ api ──> Amazon SES (ap-south-1), via the EC2 instance role
 
 ### Deploying from GitHub
 
-`.github/workflows/deploy.yml` runs on every push to `main` (or by hand: Actions → Deploy → Run workflow). Deploys run one at a time.
+HRMS runs on the **WorkEasy360 shared host** (`shared-1`, instance `i-0e090c563d8506a50`, behind
+Cloudflare) as platform product **`hrms`**, deployed the same way as the other products.
+`.github/workflows/deploy.yml` runs on every push to `main`, or by hand: Actions → Deploy → Run
+workflow.
 
-- **Secrets** (Settings → Secrets and variables → Actions → Secrets):
-  - `EC2_HOST`: the tunnel's SSH hostname (below), or the Elastic IP for direct SSH
-  - `EC2_USER`: `ubuntu`
-  - `EC2_SSH_KEY`: the deploy private key, the whole file including the BEGIN/END lines
-  - `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`: the Cloudflare Access service token (tunnel only)
-  - `EC2_KNOWN_HOSTS` (optional, tunnel only): the server's host key line, which pins it
-- **Public hostname:** `hrms.workeasy360.com`, fixed in `deploy.yml` (`PUBLIC_DOMAIN`) and baked into the web bundle.
-- **Deploy key:** an ed25519 key used only by GitHub. Its `.pub` is in `~/.ssh/authorized_keys` on the host. Password SSH login is off.
+1. **Check:** typecheck and lint, backend and frontend.
+2. **Images:** build `linux/amd64` `api` and `web` (the web bundle for `https://hrms.workeasy360.com/api`)
+   and push them to ECR `workeasy360/hrms/{api,web}`. This uses OIDC role `we360-hrms-ci-push`,
+   which trusts only this repository's `main`.
+3. **Deploy:** SSM `WE360-Deploy-hrms` on the host, with digest-pinned images. This uses OIDC role
+   `we360-hrms-deploy`, which trusts only GitHub environment `production`. The platform
+   (`deploy-project.sh --project hrms`) takes a backup, runs the manifest's `migrate` service, swaps
+   the release, health-checks it and rolls back automatically on failure.
+4. **Smoke test:** `https://hrms.workeasy360.com/api/health` and `/login`.
 
-#### Through the Cloudflare Tunnel (no open inbound port)
+- **No AWS keys or SSH keys in GitHub**, and no open inbound port: the roles are assumed with
+  short-lived OIDC tokens and the host is reached through SSM.
+- **Product manifest:** `/srv/workeasy360/platform/product-manifests/hrms.yaml` on the host
+  (services, routes, database, secret names). Secrets come from the platform, never this repository.
+- **Never run `WE360-Platform-Update`** from here: it replaces the whole platform with its stored
+  bundle and can roll other products back.
+- **Rollback:** SSM `WE360-Rollback-hrms`, or re-run an older successful Deploy run.
 
-The site is served through a Cloudflare Tunnel, so the server needs no inbound port. The deploy's
-SSH uses the same tunnel. When `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set,
-the workflow installs a pinned `cloudflared` on the runner and connects with
-`ProxyCommand cloudflared access ssh`. Set up once in Cloudflare Zero Trust:
-
-1. **Networks → Tunnels →** the tunnel serving `hrms.workeasy360.com` → **Public Hostname → Add**:
-   `ssh-hrms.workeasy360.com`, service type **SSH**, URL `localhost:22`.
-2. **Access → Applications → Add → Self-hosted** for `ssh-hrms.workeasy360.com`, with a policy
-   whose action is **Service Auth** and whose include rule is the service token from step 3.
-3. **Access → Service Auth → Create Service Token.** Put its Client ID and Secret into the two
-   secrets above, and set `EC2_HOST` to `ssh-hrms.workeasy360.com`.
-
-`sshd` must run on the server (`sudo systemctl enable --now ssh`). Port 22 can stay closed in the
-security group.
-
-#### Direct SSH
-
-Without the two Cloudflare secrets the workflow connects straight to `EC2_HOST`, and port 22 in the
-security group must accept `0.0.0.0/0`, because GitHub's runners have no fixed IPs.
+The `docker-compose.prod.yml` / `scripts/deploy.sh` setup below is the old single-host deployment
+(52.66.103.213), kept for reference.
 
 The host logs in to GHCR with the workflow's own short-lived token during the rollout and logs out afterwards, so no registry credentials are stored on the host.
 

@@ -1,13 +1,17 @@
-# Build the api and web images on GitHub, push them to GHCR, then roll them out on the
-# EC2 host over SSH. The host never builds (it is too small) and never holds source
-# code: it receives only deploy/ and the Prisma migrations, and keeps its own deploy/.env.
+# WorkEasy360 platform pipeline for product "hrms" on the WorkEasy360 shared host (shared-1), the
+# same way as the other products (e.g. ai-website-builder):
 #
-# Repository settings this needs (see deploy/README.md, "Deploying from GitHub"):
-#   secrets:   EC2_HOST, EC2_USER, EC2_SSH_KEY
+#   push to main ─► typecheck & lint ─► build linux/amd64 api + web images
+#                ─► push to ECR workeasy360/hrms/{api,web}       (OIDC role we360-hrms-ci-push, main only)
+#                ─► WE360-Deploy-hrms via SSM on the shared host (OIDC role we360-hrms-deploy,
+#                   GitHub environment "production"): digest-pinned images; the platform backs up,
+#                   runs the manifest's migrate service, deploys, health-checks and rolls back
+#                ─► smoke test
 #
-# The public hostname is fixed here (PUBLIC_DOMAIN below): it is baked into the web bundle and its
-# CSP, checked after the rollout, and registered with WorkEasy360 and in the Android app
-# (mobile/capacitor.config.json), so it changes in this repository, with them, not in a setting.
+# The product manifest is on the host (/srv/workeasy360/platform/product-manifests/hrms.yaml);
+# secrets come from the platform, never from this repository. No AWS keys are stored in GitHub:
+# both roles are assumed with short-lived OIDC tokens. This pipeline only ever runs its own
+# product's deploy document - never WE360-Platform-Update. Rollback: SSM WE360-Rollback-hrms.
 name: Deploy
 
 on:
@@ -21,148 +25,144 @@ on:
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
-# One rollout at a time; a newer push waits rather than interrupting a migration.
 concurrency:
-  group: deploy-production
+  group: hrms-production
   cancel-in-progress: false
 
 permissions:
   contents: read
-  packages: write
 
 env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT: "993191529937"
+  INSTANCE_ID: i-0e090c563d8506a50
+  PRODUCT: hrms
+  # The public hostname: baked into the web bundle and its CSP, registered with WorkEasy360 and
+  # loaded by the Android app (mobile/capacitor.config.json).
   PUBLIC_DOMAIN: hrms.workeasy360.com
 
 jobs:
-  build:
-    name: Build ${{ matrix.name }}
+  check:
+    name: Typecheck & lint
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Backend
+        working-directory: backend
+        run: |
+          npm ci --no-audit --no-fund
+          npx prisma generate
+          npx tsc --noEmit
+      - name: Frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+          npx eslint src
+
+  image:
+    name: Build ${{ matrix.name }} image
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC for we360-hrms-ci-push
     strategy:
       fail-fast: true
       matrix:
         include:
           - name: api
             context: backend
-            file: backend/Dockerfile
           - name: web
             context: frontend
-            file: frontend/Dockerfile
     steps:
       - uses: actions/checkout@v4
-
-      - name: Image name
-        id: image
-        # GHCR requires lowercase; the organization name may not be.
-        run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hrms" >> "$GITHUB_OUTPUT"
-
       - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/build-push-action@v6
+      - name: Build (linux/amd64)
+        uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          push: true
-          tags: |
-            ${{ steps.image.outputs.prefix }}-${{ matrix.name }}:${{ github.sha }}
-            ${{ steps.image.outputs.prefix }}-${{ matrix.name }}:latest
-          # Links the package to this repository, so the workflow token can pull it.
-          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          platforms: linux/amd64
+          load: true
+          tags: hrms-${{ matrix.name }}:ci
           build-args: |
             NEXT_PUBLIC_API_URL=https://${{ env.PUBLIC_DOMAIN }}/api
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
+      - name: Check the image
+        run: |
+          set -euo pipefail
+          [ "$(docker image inspect -f '{{.Architecture}}' hrms-${{ matrix.name }}:ci)" = "amd64" ]
+          [ "$(docker image inspect -f '{{.Config.User}}' hrms-${{ matrix.name }}:ci)" = "node" ]
+          echo "amd64, runs as node"
+
+      - name: AWS credentials (OIDC → we360-hrms-ci-push)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT }}:role/we360-${{ env.PRODUCT }}-ci-push
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Push to ECR
+        run: |
+          set -euo pipefail
+          REG="$AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
+          REPO="workeasy360/$PRODUCT/${{ matrix.name }}"
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REG"
+          docker tag hrms-${{ matrix.name }}:ci "$REG/$REPO:${GITHUB_SHA::12}"
+          docker push --quiet "$REG/$REPO:${GITHUB_SHA::12}"
+          echo "Pushed $REG/$REPO:${GITHUB_SHA::12}" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker logout "$REG" >/dev/null
+
   deploy:
-    name: Deploy to EC2
-    needs: build
+    name: Deploy (WE360-Deploy-hrms)
+    needs: image
     runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://hrms.workeasy360.com
     permissions:
       contents: read
-      packages: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - name: AWS credentials (OIDC → we360-hrms-deploy)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT }}:role/we360-${{ env.PRODUCT }}-deploy
+          aws-region: ${{ env.AWS_REGION }}
 
-      # Two ways in (deploy/README.md, "Deploying from GitHub"):
-      # - Cloudflare Tunnel, when CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are set: EC2_HOST is
-      #   the tunnel's SSH hostname (e.g. ssh-hrms.workeasy360.com), reached through Cloudflare Access
-      #   with a service token, so the server needs no open inbound port. EC2_KNOWN_HOSTS (optional)
-      #   pins the server's host key; without it the key is accepted on first use, inside the
-      #   Access-authenticated tunnel.
-      # - Direct SSH otherwise: EC2_HOST is the server's address and port 22 must be open.
-      - name: Configure SSH
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
-          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
-          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+      - name: Run WE360-Deploy-hrms (backup → migrate → deploy → health check → auto-rollback)
         run: |
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          if [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ]; then
-            # cloudflared, pinned and checked against the checksum in its release notes.
-            curl -fsSL -o "$RUNNER_TEMP/cloudflared.deb" \
-              https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64.deb
-            echo "5305dbaf62984e92e7daa29cdd6a35a4797edc23385d4c5b8422ff97eb96a19b  $RUNNER_TEMP/cloudflared.deb" | sha256sum -c -
-            sudo dpkg -i "$RUNNER_TEMP/cloudflared.deb" >/dev/null
-            # The service token reaches cloudflared through the environment, never a file or argv.
-            echo "TUNNEL_SERVICE_TOKEN_ID=$CF_ACCESS_CLIENT_ID" >> "$GITHUB_ENV"
-            echo "TUNNEL_SERVICE_TOKEN_SECRET=$CF_ACCESS_CLIENT_SECRET" >> "$GITHUB_ENV"
-            if [ -n "$EC2_KNOWN_HOSTS" ]; then
-              printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
-              checking=yes
-            else
-              checking=accept-new
-            fi
-            cat > ~/.ssh/config <<EOF
-          Host $EC2_HOST
-            User $EC2_USER
-            IdentityFile ~/.ssh/deploy_key
-            ProxyCommand cloudflared access ssh --hostname %h
-            StrictHostKeyChecking $checking
-            ServerAliveInterval 30
-          EOF
-            chmod 600 ~/.ssh/config
-            TUNNEL_SERVICE_TOKEN_ID="$CF_ACCESS_CLIENT_ID" TUNNEL_SERVICE_TOKEN_SECRET="$CF_ACCESS_CLIENT_SECRET" \
-              ssh -o ConnectTimeout=30 "$EC2_USER@$EC2_HOST" true \
-              || { echo "::error::Could not reach $EC2_HOST through the Cloudflare Tunnel (public hostname ssh://localhost:22, an Access application with a Service Auth policy, the service token, and the deploy key in ~/.ssh/authorized_keys)"; exit 1; }
-            echo "Connected through the Cloudflare Tunnel."
-          else
-            ssh-keyscan -T 20 -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-            test -s ~/.ssh/known_hosts || { echo "::error::Could not reach $EC2_HOST on port 22 (security group must allow 0.0.0.0/0 on 22, or set up the Cloudflare Tunnel: deploy/README.md)"; exit 1; }
-          fi
-
-      - name: Ship deploy files and migrations
-        env:
-          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
-        # deploy/.env is not in the repository, so the host's copy is never overwritten.
-        run: |
-          tar -czf - deploy backend/prisma/migrations \
-            | ssh -i ~/.ssh/deploy_key "$TARGET" 'mkdir -p ~/hrms && tar -xzf - -C ~/hrms'
-
-      - name: Roll out
-        env:
-          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
-        # The short-lived workflow token lets the host pull the images; it is removed
-        # again when the rollout ends.
-        run: |
-          prefix="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hrms"
-          printf '%s' "$TOKEN" | ssh -i ~/.ssh/deploy_key "$TARGET" "docker login ghcr.io -u '$ACTOR' --password-stdin"
-          status=0
-          ssh -i ~/.ssh/deploy_key "$TARGET" \
-            "cd ~/hrms/deploy && PULL=1 IMAGE_PREFIX='$prefix' IMAGE_TAG='${GITHUB_SHA}' bash scripts/deploy.sh" || status=$?
-          ssh -i ~/.ssh/deploy_key "$TARGET" 'docker logout ghcr.io >/dev/null' || true
-          exit $status
+          set -euo pipefail
+          REG="$AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
+          TAG="${GITHUB_SHA::12}"
+          IMAGES=""
+          for name in api web; do
+            REPO="workeasy360/$PRODUCT/$name"
+            DIGEST=$(aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' --output text)
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            IMAGES="${IMAGES:+$IMAGES,}$name=$REG/$REPO@$DIGEST"
+          done
+          echo "images: $IMAGES"
+          # WE360-Deploy-hrms takes "api=<ref>,web=<ref>" (key=ref pairs, comma separated).
+          PARAMS=$(jq -cn --arg sha "$GITHUB_SHA" --arg img "$IMAGES" '{releaseSha:[$sha], images:[$img]}')
+          CID=$(aws ssm send-command --document-name "WE360-Deploy-$PRODUCT" --instance-ids "$INSTANCE_ID" \
+                --parameters "$PARAMS" --comment "$PRODUCT $TAG by $GITHUB_ACTOR" \
+                --query Command.CommandId --output text)
+          echo "SSM command $CID"
+          ST=Pending
+          for i in $(seq 1 180); do
+            ST=$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" --query Status --output text 2>/dev/null || echo Pending)
+            case "$ST" in Success|Failed|Cancelled|TimedOut|Cancelling) break;; esac
+            sleep 10
+          done
+          aws ssm get-command-invocation --command-id "$CID" --instance-id "$INSTANCE_ID" --query StandardOutputContent --output text | tail -40
+          echo "status: $ST" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$ST" = "Success" ]
 
       - name: Smoke test
         run: |
