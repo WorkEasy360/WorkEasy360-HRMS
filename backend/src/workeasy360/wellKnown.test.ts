@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, it } from "node:test";
 import express from "express";
 import { libraries } from "./esm";
-import router, { buildDocument, SCHEMA, WELL_KNOWN_PATH } from "./wellKnown";
+import router, { buildDocument, SCHEMA, SETUP_DOCUMENT_PATH, WELL_KNOWN_PATH } from "./wellKnown";
 
 /**
  * /.well-known/workeasy360-sso (platform ADR-074 section 3), checked the way the platform's
@@ -121,6 +121,12 @@ describe("/.well-known/workeasy360-sso", () => {
       assert.equal(res.headers.get("cache-control"), "no-store");
       const document = (await res.json()) as Record<string, unknown>;
       assert.equal((await verifyProof(document)).nonce, CHALLENGE);
+
+      // The same document under /api, for hosts that route only /api/* to the API.
+      const viaApi = await fetch(`${base.replace(WELL_KNOWN_PATH, SETUP_DOCUMENT_PATH)}?challenge=${CHALLENGE}`);
+      assert.equal(viaApi.status, 200);
+      assert.equal((await verifyProof((await viaApi.json()) as Record<string, unknown>)).nonce, CHALLENGE);
+      assert.equal((await fetch(`${base.replace(WELL_KNOWN_PATH, SETUP_DOCUMENT_PATH)}?challenge=short`)).status, 400);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

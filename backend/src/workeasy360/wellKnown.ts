@@ -19,6 +19,12 @@ import { workeasy360 } from "./settings";
  * "Pending Configuration"); 400 for a malformed challenge; 503 when the key is unreadable.
  */
 export const WELL_KNOWN_PATH = "/.well-known/workeasy360-sso";
+/**
+ * The same document under /api, for hosts that route only /api/* to this API (the WorkEasy360
+ * shared host): there the web app serves /.well-known/workeasy360-sso by forwarding here
+ * (frontend/src/app/.well-known/workeasy360-sso/route.ts).
+ */
+export const SETUP_DOCUMENT_PATH = "/api/auth/workeasy360/setup-document";
 export const SCHEMA = "workeasy360-sso/1";
 /** Not the Django connector's name, so the platform's connector-version rule does not apply. */
 export const CONNECTOR = { name: "workeasy360-hrms-node", version: "1.0.0" };
@@ -30,7 +36,7 @@ const router = express.Router();
 // The proof costs a signature: a per-IP ceiling (the platform checks every 5 minutes at most).
 const limiter = rateLimit({ windowMs: 60_000, max: 30, message: "Too many requests. Please slow down." });
 
-router.get(WELL_KNOWN_PATH, limiter, async (req, res) => {
+router.get([WELL_KNOWN_PATH, SETUP_DOCUMENT_PATH], limiter, async (req, res) => {
   res.set("Cache-Control", "no-store");
   if (!workeasy360.configured) return res.status(404).json({ error: "not_found" });
   const raw = req.query.challenge;
