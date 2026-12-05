@@ -8,10 +8,11 @@ Everything you need to change WorkEasy360 HRMS and ship it. Production details l
 |---|---|
 | **Live site** | https://hrms.workeasy360.com (API under `/api`, health at `/api/health`) |
 | **Repository** | https://github.com/WorkEasy360/WorkEasy360-HRMS, branch `main` |
-| **Deploy** | Push to `main`. GitHub Actions builds the images and rolls them out to the EC2 host (about 2–3 min). |
+| **Deploy** | Push to `main`. GitHub Actions builds the images, pushes them to ECR and deploys them with SSM `WE360-Deploy-hrms` (about 5 min). |
 | **Stack** | Backend: Express + TypeScript + Prisma 5 (PostgreSQL). Frontend: Next.js 16 + React 19 + Tailwind 4. |
-| **Production DB** | Shared Aurora PostgreSQL 18 (eu-north-1). This app owns schema `hrms` only, as role `hrms_app`. |
-| **Server** | EC2 `52.66.103.213` (ap-south-1, Ubuntu 26.04, t3.small), user `ubuntu`, code in `~/hrms/deploy` |
+| **Production DB** | The product's own PostgreSQL 18 container on the shared host (database `hrms`, schema `hrms`), backed up before every deploy and nightly. |
+| **Server** | WorkEasy360 shared host `shared-1` (EC2 `i-0e090c563d8506a50`, ap-south-1), platform product `hrms`, behind Cloudflare. No inbound ports, no SSH: admin access is AWS Systems Manager. |
+| **Sign-in** | WorkEasy360 only (`WORKEASY360_SSO_ONLY=true` since 2026-12-05): sign-up, sign-in and passwords are WorkEasy360's, on the web and in the Android app. |
 
 ## Run it locally
 
@@ -152,50 +153,37 @@ A Capacitor shell that opens the live site, so web deploys update it without a n
 
 ## Deployment
 
-How it works (details: [deploy/README.md](./deploy/README.md)):
-1. `.github/workflows/deploy.yml` runs on every push to `main`, except pushes that only change Markdown. You can also start it by hand: Actions → Deploy → Run workflow.
-2. It builds `ghcr.io/workeasy360/hrms-api` and `hrms-web`, tagged with the commit sha, **on GitHub**. The t3.small can't build them.
-3. It copies `deploy/` and `backend/prisma/migrations/` to `~/hrms` on the server, then runs `deploy/scripts/deploy.sh`: pull images, `prisma migrate deploy` (one-off `migrate` service), `up -d`, wait for healthy.
-4. Smoke test: `https://DOMAIN/api/health` and `/login`.
+How it works (details: [deploy/README.md](./deploy/README.md), "Deploying from GitHub"):
+1. `.github/workflows/deploy.yml` runs on every push to `main`, except pushes that only change Markdown (or `mobile/`). You can also start it by hand: Actions → Deploy → Run workflow.
+2. It type-checks and lints, then builds the `api` and `web` images for `linux/amd64` **on GitHub** and pushes them to ECR `workeasy360/hrms/{api,web}`. It uses the OIDC role `we360-hrms-ci-push`; no AWS keys are stored in GitHub.
+3. It runs SSM `WE360-Deploy-hrms` on the shared host with the images pinned by digest. It uses the OIDC role `we360-hrms-deploy` and GitHub environment `production`. The platform takes a backup, runs the `migrate` service (`prisma migrate deploy`), swaps the release, health-checks it, and rolls back automatically on failure.
+4. Smoke test: `https://hrms.workeasy360.com/api/health` and `/login`.
 
-**GitHub settings** (Settings → Secrets and variables → Actions):
-- Secrets: `EC2_HOST` = `52.66.103.213`, `EC2_USER` = `ubuntu`, `EC2_SSH_KEY` = the GitHub-only deploy key
-- The public hostname `hrms.workeasy360.com` is set in `.github/workflows/deploy.yml` (`PUBLIC_DOMAIN`), not in a repository variable. It is served through Cloudflare; the server's own `deploy/.env` `DOMAIN` names nginx's certificate.
+The product manifest (services, routes, database, health checks) is on the host: `/srv/workeasy360/platform/product-manifests/hrms.yaml`. The platform team owns it, and the AWS roles are managed by Terraform in `WorkEasy360/workeasy360-infrastructure`.
 
-**Rollback:** Actions → Deploy → pick an older successful run → Re-run all jobs.
+**Rollback:** SSM `WE360-Rollback-hrms`, or Actions → Deploy → an older successful run → Re-run all jobs. The platform keeps the previous releases (`rollback-project.sh --project hrms --list`). Migrations are never reverted.
 
-**Server access:**
-```bash
-ssh -i <path-to>/helpdesk-ec2.pem ubuntu@52.66.103.213
-cd ~/hrms/deploy
-C="docker compose -f docker-compose.prod.yml"
-$C ps                        # status and health
-$C logs -f --tail=200 api    # API logs
-```
+**Changing a production setting:** set it in SSM Parameter Store, region `ap-south-1`, as a SecureString under `/we360/prod/hrms/app/<NAME>`. A multi-line value (a key) goes under `/we360/prod/hrms/files/<name>`, mounted at `/run/we360-secrets/<name>`, with a `*_FILE` variable pointing at it. Then redeploy (re-run the Deploy workflow). Every deploy re-renders the settings from Parameter Store, so edits made on the host are lost. Settings it holds include:
+- `DATABASE_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`
+- `APP_URL`, `CORS_ORIGIN` (`https://hrms.workeasy360.com`)
+- `WORKEASY360_*`: sign-in with WorkEasy360 ([docs/workeasy360-sso.md](./docs/workeasy360-sso.md))
+- `APP_TIMEZONE`, `AI_PROVIDER` / `AI_MODEL` / `GEMINI_API_KEY`
 
-**Changing a production setting:** edit `~/hrms/deploy/.env` on the server (it is `chmod 600` and exists only there, never in git), then run `$C up -d api`. Values it holds:
-- `DOMAIN`, `LETSENCRYPT_EMAIL`
-- `DATABASE_URL` (role `hrms_app`, `?schema=hrms`)
-- `JWT_*` secrets
-- `ALLOW_PUBLIC_REGISTRATION`
-- `APP_TIMEZONE`
-- `SES_REGION` / `MAIL_FROM` (commented out until SES is ready)
-- `IMAGE_PREFIX` / `IMAGE_TAG` (written by the deploy)
+A new environment variable needs three changes: read it in the backend, document it in `backend/.env.example`, and add it to Parameter Store.
 
-A new environment variable needs three changes: read it in the backend, document it in `deploy/.env.example` (and `backend/.env.example`), and add it to the server's `.env`.
+**Checking production** (read-only, through SSM): `verify-deployment.sh --project hrms --public` on the host reports containers, health checks and the public URL. The deploy log is `/var/log/we360/deployments.jsonl`.
 
-**Changing the domain:**
-1. Point DNS at `52.66.103.213`.
-2. Update `DOMAIN` in the server `.env`.
-3. On the server, run `bash scripts/init-letsencrypt.sh`.
-4. Update the `DOMAIN` variable on GitHub, then re-run the workflow. The web bundle bakes in the API URL.
+**Changing the domain:** update `PUBLIC_DOMAIN` in `deploy.yml` (it is baked into the web bundle), `mobile/capacitor.config.json` (then a new APK), the manifest's routes (platform team), `APP_URL` / `CORS_ORIGIN` / `WORKEASY360_*_URI` in Parameter Store, and the HRMS registration in WorkEasy360 Super Admin.
 
 ### Never do this in production
 
-- Don't run `prisma migrate dev`, `migrate reset`, `db push`, or any seed against Aurora. Releases only run `prisma migrate deploy`.
-- Don't touch schemas `public` (another product) or `helpdesk` (the help desk app), and don't change grants for other roles. The Aurora admin (`postgres`) login is only for creating this app's role and schema (`deploy/sql/01-create-role-and-schema.sql`, already done).
+- Don't run `prisma migrate dev`, `migrate reset`, `db push`, or any seed against the production database. Releases only run `prisma migrate deploy`, and migrations must stay backward compatible (expand, then contract).
+- Don't run `WE360-Platform-Update`. It replaces the whole platform with a stored bundle and can roll other products back.
+- Don't touch another product's containers, parameters, roles or routes on the shared host.
 - Don't build images on the server, and don't upload images from a PC. Let GitHub Actions build them.
 - Don't commit `.env` files or keys. `.gitignore` already covers `.env*` (except `*.example`).
+
+The old single-server setup (EC2 `52.66.103.213`, `deploy/docker-compose.prod.yml`, `deploy/scripts/deploy.sh`) no longer serves HRMS. It is kept in `deploy/` for reference only.
 
 ## Gotchas we hit
 
@@ -204,7 +192,7 @@ A new environment variable needs three changes: read it in the backend, document
 - **Prisma on Windows:** `migrate dev` fails with a locked `query_engine-windows.dll.node` while the backend is running; stop it first.
 - **Dates:** `@db.Date` columns are stored as UTC midnight. Use `today()` and `monthRange()` from `utils/date.ts`, and `localIsoDate()` from `components/format.ts` on the frontend. The API container runs with `TZ=Asia/Kolkata` (from `APP_TIMEZONE`).
 - **Rate limits:** 10 sign-in and password requests per minute per IP. Test scripts that sign in repeatedly will hit HTTP 429. That's intended.
-- **Shared cluster capacity:** Aurora allows 79 connections in total. This app uses at most 10 (role limit 20); the help desk and the other product share the rest.
+- **Fresh checkouts and `tsc`:** `next-env.d.ts` and `.next/types` are generated and git-ignored. On a clean checkout, run `npx next typegen` in `frontend/` before `npx tsc --noEmit` (CI does).
 
 ## Scope: the essential release
 
@@ -237,9 +225,8 @@ Things that are easy to get wrong, and are deliberate:
 
 ## Open items
 
-- Email: verify `workeasy360.com` in SES (ap-south-1), get production access, and allow the `helpdesk-ec2` instance role to use `ses:SendEmail` on that identity. Then set `SES_REGION` and `MAIL_FROM` on the server.
-- Close public sign-up once the real organization exists (`ALLOW_PUBLIC_REGISTRATION=false`).
-- Move to a real domain (see above).
-- Rotate the Aurora admin password and the first HRMS admin password; both were shared during setup.
+- Email: verify `workeasy360.com` in SES (ap-south-1) and get production access, then set `SES_REGION` and `MAIL_FROM` in Parameter Store.
+- The OIDC trust fix on `we360-hrms-ci-push` / `we360-hrms-deploy` (the immutable subject `repo:WorkEasy360@330422517/WorkEasy360-HRMS@1383552218:...`, 2026-11-30) must also go into `workeasy360-infrastructure`, or the next Terraform apply reverts it and deploys fail.
+- GitHub: restrict the `production` environment to `main`, and delete the obsolete `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY` secrets and the `DOMAIN` variable.
 - WorkEasy360 sign-in keeps its refresh token in an httpOnly cookie and the access token in memory; password sign-in still uses `localStorage` (later: move it to the cookie too). Redis-backed rate limiting if the API ever runs on more than one host.
-- WorkEasy360 sign-in go-live: see "Before go-live" in [docs/workeasy360-sso.md](./docs/workeasy360-sso.md) (a real domain first, DNS proof, keys, binding companies).
+- WorkEasy360 sign-in is live and the only way in (2026-12-05). Still to do: a real-browser acceptance run (Start Free Trial → Open HRMS → signed in with the mapped role), on the web and in the Android app 1.0.7.

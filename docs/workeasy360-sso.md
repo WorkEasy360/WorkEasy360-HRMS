@@ -5,6 +5,13 @@ platform's onboarding contract (`docs/universal-sso/onboarding-a-product.md` in 
 repository, "The contract, for every adapter"). Password sign-in keeps working beside it unless
 `WORKEASY360_SSO_ONLY=true`, so live customers are never locked out.
 
+**Production (since 2026-12-05):** WorkEasy360 is the only way in on `https://hrms.workeasy360.com`
+(`WORKEASY360_SSO_ONLY=true`, `WORKEASY360_LINK_BY_VERIFIED_EMAIL=true`). The product code is `hrms`,
+the issuer is `https://auth.workeasy360.com` and the client key id is `hrms-sso-2026-12-02`. Settings
+are in SSM Parameter Store `/we360/prod/hrms/app/*`, and the private key is under
+`/we360/prod/hrms/files/workeasy360-private-key.pem`. The Android app signs in the same way from APK
+1.0.7.
+
 - [What happens](#what-happens)
 - [Register HRMS in Super Admin](#register-hrms-in-super-admin)
 - [Environment](#environment)
@@ -95,7 +102,7 @@ The product's host is `https://hrms.workeasy360.com` (see [Before go-live](#befo
 
 | Field | Value |
 |---|---|
-| Product code | `workeasy_hrms` (or set `WORKEASY360_PRODUCT_CODE` to the code the catalog uses) |
+| Product code | `hrms` in production (set with `WORKEASY360_PRODUCT_CODE`; the code's default is `workeasy_hrms`) |
 | Launch URL | `https://hrms.workeasy360.com/api/auth/workeasy360/start` (the launcher adds `?organization=<uuid>`) |
 | Redirect URI | `https://hrms.workeasy360.com/api/auth/callback/workeasy360` (exact) |
 | Back-channel logout URI | `https://hrms.workeasy360.com/api/auth/workeasy360/backchannel-logout` (same origin as the redirect URI, as ADR-069 requires) |
@@ -109,7 +116,7 @@ The product's host is `https://hrms.workeasy360.com` (see [Before go-live](#befo
 Or with the platform's operator command (the back-channel URI is then set in the console):
 
 ```
-manage.py connect_product_sso --actor <staff email> --product workeasy_hrms \
+manage.py connect_product_sso --actor <staff email> --product hrms \
     --redirect-uri https://hrms.workeasy360.com/api/auth/callback/workeasy360 \
     --post-logout-redirect-uri https://hrms.workeasy360.com/login \
     --sign-in-mode sso_optional --login-url https://hrms.workeasy360.com/login \
@@ -122,13 +129,13 @@ Then grant HRMS to a test organization (entitlement) and run the platform's conf
 
 ## Environment
 
-In `backend/.env` (development) or `deploy/.env` (production). See `backend/.env.example`.
+In `backend/.env` (development). In production, in SSM Parameter Store `/we360/prod/hrms/app/<NAME>` (SecureString, region `ap-south-1`), applied by the next deploy; the private key goes under `/we360/prod/hrms/files/` and `WORKEASY360_PRIVATE_KEY_FILE` points at `/run/we360-secrets/<name>`. See `backend/.env.example`.
 
 | Variable | Value |
 |---|---|
 | `WORKEASY360_ISSUER` | The issuer the integration kit names, **exactly** (no trailing slash). Today `https://auth.workeasy360.com`; `https://accounts.workeasy360.com` once ADR-067 stage b is live, in a release that also runs `move-issuer`. |
 | `WORKEASY360_CLIENT_ID` | From the registration |
-| `WORKEASY360_PRODUCT_CODE` | Default `workeasy_hrms` |
+| `WORKEASY360_PRODUCT_CODE` | Default `workeasy_hrms`; production uses `hrms` (the catalog code) |
 | `WORKEASY360_REDIRECT_URI` | `https://<host>/api/auth/callback/workeasy360` |
 | `WORKEASY360_POST_LOGOUT_REDIRECT_URI` | `https://<host>/login` (empty: "Sign out of WorkEasy360 too" is not offered) |
 | `WORKEASY360_KEY_ID` | The credential id of the public key |
@@ -360,21 +367,25 @@ the app.
 
 ## Before go-live
 
-1. **The host is `hrms.workeasy360.com`** (through Cloudflare). The web bundle is built for it
+Done for production on 2026-12-05. Kept as the checklist for another environment:
+
+1. **Host:** `hrms.workeasy360.com` (through Cloudflare). The web bundle is built for it
    (`deploy.yml`, `PUBLIC_DOMAIN`) and the APK loads it (`mobile/capacitor.config.json`). Register
-   every HRMS address with WorkEasy360 on this host, and set the server's `deploy/.env`
-   `WORKEASY360_*` values (redirect URI `https://hrms.workeasy360.com/api/auth/callback/workeasy360`).
+   every HRMS address with WorkEasy360 on this host (redirect URI
+   `https://hrms.workeasy360.com/api/auth/callback/workeasy360`).
 2. Publish the `_w360-product-verify.<host>` TXT record Super Admin shows, and keep it published.
-3. Generate the production key pair; put the private key in the secret store and mount it into the
-   `api` container; set the `WORKEASY360_*` variables in `deploy/.env`.
+3. Generate the key pair (`keygen`). Store the private key in Parameter Store under
+   `/we360/prod/hrms/files/`, register the public key in Super Admin under the id you put in
+   `WORKEASY360_KEY_ID`, and set the other `WORKEASY360_*` parameters.
 4. Register the production integration (above), grant HRMS to the customers' organizations and map
    their plans.
-5. Bind every live company to its WorkEasy360 organization with `link-organization` **before**
-   announcing the button (otherwise a first sign-in creates an empty company), and link existing
-   people with `link-user` (their email alone does not link them; leave
-   `WORKEASY360_LINK_BY_VERIFIED_EMAIL` off unless the owner accepts verified-email linking).
-6. Deploy (the migration is additive), run `check --organization <uuid>`, sign in once and sign out
-   everywhere, run the platform's conformance run, then activate and publish the integration.
-7. Install the APK that signs in through WorkEasy360 before turning `WORKEASY360_SSO_ONLY` on.
+5. Bind live companies to their WorkEasy360 organizations with `link-organization`. Otherwise a
+   first sign-in creates a new, empty company. With `WORKEASY360_LINK_BY_VERIFIED_EMAIL=true`,
+   people HR has added are linked at their first sign-in by their verified address, inside their
+   own company only.
+6. Redeploy so the settings are applied, run `check --organization <uuid>`, sign in once and sign
+   out everywhere, then activate and publish the integration.
+7. Install the APK that signs in through WorkEasy360 (1.0.7 or later) before turning
+   `WORKEASY360_SSO_ONLY` on.
 8. Issuer: configure the one the kit names today (`auth.`); move to `accounts.` only in a release that
    also runs `move-issuer --from https://auth.workeasy360.com --apply`.

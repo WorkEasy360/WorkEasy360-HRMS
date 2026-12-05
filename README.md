@@ -11,7 +11,7 @@ README.md
 ```
 
 > **Developers start here: [DEVELOPMENT.md](./DEVELOPMENT.md)** — local setup, code map, conventions, and how to ship.
-> Production deployment (EC2 + shared Aurora PostgreSQL, deployed by GitHub Actions): [deploy/README.md](./deploy/README.md). Live: https://hrms.workeasy360.com
+> Production: the WorkEasy360 shared host (platform product `hrms`, deployed by GitHub Actions through ECR and SSM): [deploy/README.md](./deploy/README.md). Live: https://hrms.workeasy360.com. Sign-up and sign-in are WorkEasy360's ([docs/workeasy360-sso.md](./docs/workeasy360-sso.md)).
 
 ## Prerequisites
 
