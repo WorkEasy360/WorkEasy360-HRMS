@@ -16,6 +16,8 @@ Everything you need to change WorkEasy360 HRMS and ship it. Production details l
 
 ## Run it locally
 
+Setting up a new machine from scratch? Follow [docs/NEW-DEVICE-SETUP.md](./docs/NEW-DEVICE-SETUP.md).
+
 Prerequisites: Node 20+, Docker Desktop.
 
 1. **Database:** the local Postgres is the Docker container `workeasy-postgres` on port **5433**, not the native Postgres on 5432.
@@ -25,7 +27,7 @@ Prerequisites: Node 20+, Docker Desktop.
    ```
    On a new machine, create it once:
    ```bash
-   docker run -d --name workeasy-postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=workeasy360 -p 5433:5432 postgres:16
+   docker run -d --name workeasy-postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=workeasy360 -p 5433:5432 -v workeasy-pgdata:/var/lib/postgresql/data postgres:16
    ```
 2. **Backend** (http://localhost:4000):
    ```bash
